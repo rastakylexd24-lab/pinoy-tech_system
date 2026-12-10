@@ -1,0 +1,391 @@
+import type { CheckoutDetails } from "../checkoutRules";
+import { supabase } from "./supabase";
+
+export type ProductRow = {
+  id: string;
+  sku: string | null;
+  name: string;
+  category: string;
+  price: number;
+  stock: number;
+  description: string;
+  specs: string[];
+  eligible: boolean;
+  bundle: boolean;
+  components: string[] | null;
+  warranty: number;
+  accent: string;
+  image: string;
+  low_stock: boolean;
+};
+
+export type AppProduct = {
+  id: string;
+  name: string;
+  category: string;
+  price: number;
+  stock: number;
+  description: string;
+  specs: string[];
+  eligible: boolean;
+  accent: string;
+  image: string;
+  lowStock?: boolean;
+  bundle?: boolean;
+  sku?: string;
+  warranty?: number;
+  components?: string[];
+};
+
+export type AppProfile = {
+  name: string;
+  email: string;
+  mobile: string;
+  property: string;
+  address: string;
+  role?: "customer" | "admin";
+};
+
+export type AppOrder = {
+  id: string;
+  date: string;
+  email: string;
+  items: AppProduct[];
+  checkout?: CheckoutDetails;
+  paid?: boolean;
+  status?: string;
+  request?: string;
+};
+
+export type AppCartItem = {
+  key: string;
+  id: string;
+  qty: number;
+  option?: string;
+  installation?: boolean;
+  checked: boolean;
+};
+
+export type ServiceRequestRecord = {
+  id: string;
+  user_id: string;
+  order_id: string | null;
+  subject: string;
+  details: string;
+  status: "Open" | "In Progress" | "Resolved";
+  created_at: string;
+};
+
+export type StoreSettingsRecord = {
+  store_name: string;
+  support_email: string;
+  contact_number: string;
+  business_hours: string;
+  store_address: string;
+  notify_new_order: boolean;
+  notify_low_stock: boolean;
+  notify_service_request: boolean;
+};
+
+export function computeEffectiveStock(raw: AppProduct[]): AppProduct[] {
+  const byId = new Map(raw.map(p => [p.id, p.stock]));
+  return raw.map(p => ({
+    ...p,
+    stock: p.components?.length
+      ? Math.min(...p.components.map(cid => byId.get(cid) ?? 0))
+      : p.stock,
+  }));
+}
+
+export async function fetchProductsFromDb(): Promise<AppProduct[]> {
+  if (!supabase) return [];
+  const { data, error } = await supabase
+    .from("products")
+    .select("*")
+    .order("created_at", { ascending: true });
+  if (error) throw error;
+  const mapped: AppProduct[] = (data as ProductRow[]).map(row => ({
+    id: row.id,
+    sku: row.sku ?? undefined,
+    name: row.name,
+    category: row.category,
+    price: row.price,
+    stock: row.stock,
+    description: row.description,
+    specs: row.specs ?? [],
+    eligible: row.eligible,
+    bundle: row.bundle,
+    components: row.components ?? undefined,
+    warranty: row.warranty,
+    accent: row.accent,
+    image: row.image,
+    lowStock: row.low_stock,
+  }));
+  return computeEffectiveStock(mapped);
+}
+
+export async function upsertProductInDb(product: AppProduct): Promise<void> {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { error } = await supabase.from("products").upsert({
+    id: product.id,
+    sku: product.sku ?? null,
+    name: product.name,
+    category: product.category,
+    price: product.price,
+    stock: product.stock,
+    description: product.description,
+    specs: product.specs,
+    eligible: product.eligible,
+    bundle: Boolean(product.bundle),
+    components: product.components ?? null,
+    warranty: product.warranty ?? 12,
+    accent: product.accent || "blue",
+    image: product.image || "/products/image-unavailable.svg",
+    low_stock: Boolean(product.lowStock),
+    updated_at: new Date().toISOString(),
+  });
+  if (error) throw error;
+}
+
+export async function deleteProductInDb(productId: string): Promise<void> {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { error } = await supabase.from("products").delete().eq("id", productId);
+  if (error) throw error;
+}
+
+export async function fetchProfileFromDb(userId: string): Promise<AppProfile | null> {
+  if (!supabase) return null;
+  const { data, error } = await supabase
+    .from("profiles")
+    .select("role, name, email, mobile, property, address")
+    .eq("id", userId)
+    .maybeSingle();
+  if (error) throw error;
+  if (!data) return null;
+  return {
+    role: data.role === "admin" ? "admin" : "customer",
+    name: data.name ?? "",
+    email: data.email ?? "",
+    mobile: data.mobile ?? "",
+    property: data.property ?? "",
+    address: data.address ?? "",
+  };
+}
+
+export async function updateProfileInDb(userId: string, profile: AppProfile): Promise<void> {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { error } = await supabase
+    .from("profiles")
+    .update({
+      name: profile.name.trim(),
+      email: profile.email.trim(),
+      mobile: profile.mobile.trim(),
+      property: profile.property,
+      address: profile.address.trim(),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", userId);
+  if (error) throw error;
+}
+
+export async function fetchOrdersFromDb(): Promise<AppOrder[]> {
+  if (!supabase) return [];
+  const { data, error } = await supabase
+    .from("orders")
+    .select("*, order_items(*)")
+    .order("created_at", { ascending: false });
+  if (error) throw error;
+  return (data ?? []).map((row: Record<string, unknown>) => {
+    const rawItems = Array.isArray(row.order_items) ? row.order_items : [];
+    const expandedItems: AppProduct[] = [];
+    for (const oi of rawItems as Array<Record<string, unknown>>) {
+      const qty = Number(oi.qty ?? 1);
+      for (let i = 0; i < qty; i++) {
+        expandedItems.push({
+          id: String(oi.product_id),
+          name: String(oi.product_name),
+          category: "",
+          price: Number(oi.unit_price),
+          stock: 0,
+          description: "",
+          specs: [],
+          eligible: Boolean(oi.installation),
+          accent: "blue",
+          image: `/products/${String(oi.product_id)}.webp`,
+        });
+      }
+    }
+    const checkout: CheckoutDetails = {
+      payment: String(row.payment_method),
+      delivery: (row.delivery_method === "Express" ? "Express" : "Standard") as "Standard" | "Express",
+      fee: Number(row.delivery_fee ?? 0),
+      contact: {
+        name: String(row.contact_name ?? ""),
+        email: String(row.contact_email ?? ""),
+        mobile: String(row.contact_mobile ?? ""),
+        type: String(row.customer_type ?? "Individual"),
+      },
+      address: {
+        street: String(row.street ?? ""),
+        barangay: String(row.barangay ?? ""),
+        city: String(row.city ?? ""),
+        province: String(row.province ?? ""),
+        zip: String(row.zip ?? ""),
+      },
+      installation: row.install_date
+        ? {
+            date: String(row.install_date),
+            slot: String(row.install_slot ?? ""),
+            property: String(row.install_property ?? ""),
+            notes: String(row.install_notes ?? ""),
+          }
+        : undefined,
+    };
+    return {
+      id: String(row.id),
+      date: String(row.created_at),
+      email: String(row.email),
+      items: expandedItems,
+      checkout,
+      paid: Boolean(row.paid),
+      status: String(row.status ?? "Processing"),
+      request: String(row.request_id ?? ""),
+    };
+  });
+}
+
+export async function placeOrderInDb(
+  requestId: string,
+  checkout: CheckoutDetails,
+  items: AppCartItem[]
+): Promise<string> {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const payload = items.map(item => ({
+    product_id: item.id,
+    qty: item.qty,
+    selected_option: item.option ?? null,
+    installation: Boolean(item.installation),
+  }));
+  const { data, error } = await supabase.rpc("place_order", {
+    p_request_id: requestId,
+    p_delivery_method: checkout.delivery,
+    p_delivery_fee: checkout.fee,
+    p_payment_method: checkout.payment,
+    p_contact_name: checkout.contact.name,
+    p_contact_email: checkout.contact.email,
+    p_contact_mobile: checkout.contact.mobile,
+    p_customer_type: checkout.contact.type,
+    p_street: checkout.address.street,
+    p_barangay: checkout.address.barangay,
+    p_city: checkout.address.city,
+    p_province: checkout.address.province,
+    p_zip: checkout.address.zip,
+    p_install_date: checkout.installation?.date ?? null,
+    p_install_slot: checkout.installation?.slot ?? null,
+    p_install_property: checkout.installation?.property ?? null,
+    p_install_notes: checkout.installation?.notes ?? null,
+    p_items: payload,
+  });
+  if (error) throw error;
+  return String(data);
+}
+
+export async function markOrderPaidInDb(orderId: string): Promise<void> {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { error } = await supabase.from("orders").update({ paid: true }).eq("id", orderId);
+  if (error) throw error;
+}
+
+export async function fetchCartFromDb(userId: string): Promise<AppCartItem[]> {
+  if (!supabase) return [];
+  const { data, error } = await supabase
+    .from("cart_items")
+    .select("item_key, product_id, qty, selected_option, installation, checked")
+    .eq("user_id", userId);
+  if (error) throw error;
+  return (data ?? []).map(row => ({
+    key: row.item_key,
+    id: row.product_id,
+    qty: row.qty,
+    option: row.selected_option ?? undefined,
+    installation: Boolean(row.installation),
+    checked: Boolean(row.checked),
+  }));
+}
+
+export async function syncCartToDb(userId: string, items: AppCartItem[]): Promise<void> {
+  if (!supabase) return;
+  const { error: delErr } = await supabase.from("cart_items").delete().eq("user_id", userId);
+  if (delErr) throw delErr;
+  if (!items.length) return;
+  const rows = items.map(item => ({
+    user_id: userId,
+    item_key: item.key,
+    product_id: item.id,
+    qty: item.qty,
+    selected_option: item.option ?? null,
+    installation: Boolean(item.installation),
+    checked: item.checked,
+    updated_at: new Date().toISOString(),
+  }));
+  const { error: insErr } = await supabase.from("cart_items").insert(rows);
+  if (insErr) throw insErr;
+}
+
+export async function fetchServiceRequestsFromDb(): Promise<ServiceRequestRecord[]> {
+  if (!supabase) return [];
+  const { data, error } = await supabase
+    .from("service_requests")
+    .select("*")
+    .order("created_at", { ascending: false });
+  if (error) throw error;
+  return (data ?? []) as ServiceRequestRecord[];
+}
+
+export async function createServiceRequestInDb(
+  userId: string,
+  orderId: string | null,
+  subject: string,
+  details: string
+): Promise<ServiceRequestRecord> {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { data, error } = await supabase
+    .from("service_requests")
+    .insert({ user_id: userId, order_id: orderId || null, subject: subject.trim(), details: details.trim() })
+    .select("*")
+    .single();
+  if (error) throw error;
+  return data as ServiceRequestRecord;
+}
+
+export async function updateServiceRequestStatusInDb(
+  id: string,
+  status: "Open" | "In Progress" | "Resolved"
+): Promise<void> {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { error } = await supabase.from("service_requests").update({ status }).eq("id", id);
+  if (error) throw error;
+}
+
+export async function deleteServiceRequestInDb(id: string): Promise<void> {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { error } = await supabase.from("service_requests").delete().eq("id", id);
+  if (error) throw error;
+}
+
+export async function fetchStoreSettingsFromDb(): Promise<StoreSettingsRecord | null> {
+  if (!supabase) return null;
+  const { data, error } = await supabase.from("store_settings").select("*").eq("id", 1).maybeSingle();
+  if (error) throw error;
+  return data as StoreSettingsRecord | null;
+}
+
+export async function saveStoreSettingsInDb(settings: StoreSettingsRecord): Promise<void> {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { error } = await supabase.from("store_settings").upsert({
+    id: 1,
+    ...settings,
+    updated_at: new Date().toISOString(),
+  });
+  if (error) throw error;
+}
