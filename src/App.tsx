@@ -1955,7 +1955,7 @@ function Marketplace({
   if(path==="/" || path==="/storefront")return <>{toastNode}<Storefront route={route} go={go} cartCount={cartCount} add={add} authed={customer} profile={profile} signOut={signOut}/></>;
   if(path==="/admin/login")return <LoginPage kind="admin" go={go} onSuccess={()=>{setAdmin(true);go("/admin/dashboard");}} setPendingCheckout={setPendingCheckout}/>;
   if(path==="/admin/forgot-password")return <ForgotPassword kind="admin" go={go}/>;
-  if(path.startsWith("/admin/"))return admin?<AdminPortal path={path} go={go} visitStorefront={()=>{go("/storefront");}}/>:<LoginPage kind="admin" go={go} onSuccess={()=>{setAdmin(true);go("/admin/dashboard");}} setPendingCheckout={setPendingCheckout}/>;
+  if(path==="/admin" || path.startsWith("/admin/"))return admin?<AdminPortal path={path} go={go} visitStorefront={()=>{go("/storefront");}}/>:<LoginPage kind="admin" go={go} onSuccess={()=>{setAdmin(true);go("/admin/dashboard");}} setPendingCheckout={setPendingCheckout}/>;
   if(path==="/customer/login")return <LoginPage kind="customer" go={go} onSuccess={()=>loginCustomer()} setPendingCheckout={setPendingCheckout}/>;
   if(path==="/customer/forgot-password")return <ForgotPassword kind="customer" go={go}/>;
   if(path==="/customer/register")return <RegisterPage go={go} onRegister={register}/>;
