@@ -8,21 +8,28 @@ import {
   createServiceRequestInDb,
   deleteProductInDb,
   deleteServiceRequestInDb,
+  deleteSupplierInDb,
+  fetchAllProfilesFromDb,
   fetchCartFromDb,
   fetchOrdersFromDb,
   fetchProductsFromDb,
   fetchProfileFromDb,
   fetchServiceRequestsFromDb,
   fetchStoreSettingsFromDb,
+  fetchSuppliersFromDb,
   markOrderPaidInDb,
   placeOrderInDb,
   saveStoreSettingsInDb,
+  setUserRoleInDb,
   syncCartToDb,
   updateProfileInDb,
   updateServiceRequestStatusInDb,
   upsertProductInDb,
+  upsertSupplierInDb,
+  type AdminProfileRecord,
   type ServiceRequestRecord,
   type StoreSettingsRecord,
+  type SupplierRecord,
 } from "./lib/db";
 
 type Product = {
@@ -416,6 +423,528 @@ function AdminDashboard({ go }: { go: (p: string) => void }) {
       <section className="panel"><div className="panel-head"><div><h3>Attention required</h3><p>Priority operations</p></div></div><div className="task-list">{[...out,...low].slice(0,5).map(p => <button key={p.id} onClick={() => go("/admin/inventory")}><span className={p.stock ? "dot amber" : "dot red"}/>{p.name}<small>{p.stock ? `${p.stock} units remaining` : "Out of stock"}</small></button>)}<button onClick={() => go("/admin/installations")}><span className="dot blue"/>{installations.length} installation requests<small>Awaiting confirmation</small></button></div></section></div></>;
 }
 
+function SuppliersPanel() {
+  const [suppliers, setSuppliers] = useState<SupplierRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"all" | "Active" | "Inactive">("all");
+  const [notice, setNotice] = useState<{ tone: "success" | "error"; text: string } | null>(null);
+  const [editing, setEditing] = useState<SupplierRecord | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [form, setForm] = useState({
+    name: "",
+    contact_person: "",
+    email: "",
+    phone: "",
+    category: CATEGORIES[0],
+    lead_time_days: "7",
+    status: "Active" as "Active" | "Inactive",
+    notes: "",
+  });
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const rows = await fetchSuppliersFromDb();
+      setSuppliers(rows);
+    } catch (err) {
+      setNotice({ tone: "error", text: err instanceof Error ? err.message : "Could not load suppliers." });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  const openCreate = () => {
+    setForm({ name: "", contact_person: "", email: "", phone: "", category: CATEGORIES[0], lead_time_days: "7", status: "Active", notes: "" });
+    setEditing(null);
+    setCreating(true);
+    setNotice(null);
+  };
+
+  const openEdit = (s: SupplierRecord) => {
+    setForm({
+      name: s.name,
+      contact_person: s.contact_person,
+      email: s.email,
+      phone: s.phone,
+      category: s.category,
+      lead_time_days: String(s.lead_time_days),
+      status: s.status,
+      notes: s.notes,
+    });
+    setCreating(false);
+    setEditing(s);
+    setNotice(null);
+  };
+
+  const saveSupplier = async (e: FormEvent) => {
+    e.preventDefault();
+    const leadDays = Number(form.lead_time_days);
+    if (!form.name.trim() || !Number.isInteger(leadDays) || leadDays < 0) {
+      setNotice({ tone: "error", text: "Enter a supplier name and a valid non-negative lead time." });
+      return;
+    }
+    setSaving(true);
+    try {
+      await upsertSupplierInDb({
+        ...(editing ? { id: editing.id } : {}),
+        name: form.name,
+        contact_person: form.contact_person,
+        email: form.email,
+        phone: form.phone,
+        category: form.category,
+        lead_time_days: leadDays,
+        status: form.status,
+        notes: form.notes,
+      });
+      await load();
+      setNotice({ tone: "success", text: editing ? `Updated ${form.name.trim()}.` : `Added ${form.name.trim()}.` });
+      setEditing(null);
+      setCreating(false);
+    } catch (err) {
+      setNotice({ tone: "error", text: err instanceof Error ? err.message : "Could not save supplier." });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async (s: SupplierRecord) => {
+    if (!window.confirm(`Delete supplier "${s.name}"?`)) return;
+    try {
+      await deleteSupplierInDb(s.id);
+      setSuppliers(prev => prev.filter(item => item.id !== s.id));
+      setNotice({ tone: "success", text: `Removed ${s.name}.` });
+    } catch (err) {
+      setNotice({ tone: "error", text: err instanceof Error ? err.message : "Could not delete supplier." });
+    }
+  };
+
+  const filtered = suppliers.filter(s => {
+    if (statusFilter !== "all" && s.status !== statusFilter) return false;
+    const q = search.trim().toLowerCase();
+    if (!q) return true;
+    return [s.name, s.contact_person, s.email, s.phone, s.category].join(" ").toLowerCase().includes(q);
+  });
+
+  return (
+    <>
+      <div className="section-title">
+        <div>
+          <h2>Suppliers</h2>
+          <p>Manage PinoyTech Solutions hardware suppliers, lead times, and contacts.</p>
+        </div>
+        <Button onClick={openCreate}>New Supplier</Button>
+      </div>
+      {notice && <Alert tone={notice.tone}>{notice.text}</Alert>}
+      {(creating || editing) && (
+        <section className="panel mb-5">
+          <h3>{editing ? `Edit ${editing.name}` : "New Supplier"}</h3>
+          <form onSubmit={saveSupplier} className="mt-4 grid gap-3">
+            <div className="form-grid">
+              <Field label="Supplier name" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} required />
+              <Field label="Contact person" value={form.contact_person} onChange={e => setForm({ ...form, contact_person: e.target.value })} />
+              <Field label="Email" type="email" value={form.email} onChange={e => setForm({ ...form, email: e.target.value })} />
+              <Field label="Phone" value={form.phone} onChange={e => setForm({ ...form, phone: e.target.value })} />
+              <label className="field">
+                <span>Primary category</span>
+                <select value={form.category} onChange={e => setForm({ ...form, category: e.target.value })}>
+                  {CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
+                </select>
+              </label>
+              <Field label="Lead time (days)" type="number" min={0} value={form.lead_time_days} onChange={e => setForm({ ...form, lead_time_days: e.target.value })} />
+              <label className="field">
+                <span>Status</span>
+                <select value={form.status} onChange={e => setForm({ ...form, status: e.target.value as "Active" | "Inactive" })}>
+                  <option value="Active">Active</option>
+                  <option value="Inactive">Inactive</option>
+                </select>
+              </label>
+            </div>
+            <Field label="Notes" value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} placeholder="Terms, warranty handling, or delivery notes" />
+            <div className="flex gap-2">
+              <Button disabled={saving}>{saving ? "Saving…" : "Save Supplier"}</Button>
+              <Button type="button" variant="outline" onClick={() => { setCreating(false); setEditing(null); }}>Cancel</Button>
+            </div>
+          </form>
+        </section>
+      )}
+      <section className="panel admin-product-panel">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 p-4">
+          <input
+            aria-label="Search suppliers"
+            className="min-h-10 w-full max-w-xs rounded-lg border border-slate-300 px-3 text-sm"
+            placeholder="Search name, contact, or email"
+            value={search}
+            onChange={e => setSearch(e.target.value)}
+          />
+          <label className="text-sm font-medium text-slate-700">
+            Status{" "}
+            <select
+              className="ml-1 min-h-10 rounded-lg border border-slate-300 px-2 text-sm"
+              value={statusFilter}
+              onChange={e => setStatusFilter(e.target.value as "all" | "Active" | "Inactive")}
+            >
+              <option value="all">All ({suppliers.length})</option>
+              <option value="Active">Active</option>
+              <option value="Inactive">Inactive</option>
+            </select>
+          </label>
+        </div>
+        {loading ? (
+          <div className="p-6 text-sm text-slate-500">Loading suppliers…</div>
+        ) : filtered.length ? (
+          <>
+            <div className="admin-table-head">
+              <span>Supplier</span>
+              <span>Category</span>
+              <span>Lead time</span>
+              <span>Status / Actions</span>
+            </div>
+            {filtered.map(s => (
+              <div className="admin-product-row" key={s.id}>
+                <div>
+                  <span>
+                    <strong>{s.name}</strong>
+                    <small>{s.contact_person || "No contact"} · {s.email || s.phone || "No contact info"}</small>
+                  </span>
+                </div>
+                <span>{s.category}</span>
+                <strong>{s.lead_time_days} days</strong>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className={`status-pill ${s.status === "Active" ? "!bg-emerald-50 !text-emerald-700" : "!bg-slate-100 !text-slate-600"}`}>
+                    {s.status}
+                  </span>
+                  <button type="button" onClick={() => openEdit(s)} className="text-xs font-bold text-blue-700 hover:underline">Edit</button>
+                  <button type="button" onClick={() => handleDelete(s)} className="text-xs font-bold text-rose-600 hover:underline">Delete</button>
+                </div>
+              </div>
+            ))}
+          </>
+        ) : (
+          <div className="p-6 text-sm text-slate-500">No suppliers match your filter.</div>
+        )}
+      </section>
+    </>
+  );
+}
+
+function CustomersPanel({ orders }: { orders: Order[] }) {
+  const [profiles, setProfiles] = useState<AdminProfileRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [search, setSearch] = useState("");
+  const [propertyFilter, setPropertyFilter] = useState("all");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    setLoading(true);
+    fetchAllProfilesFromDb()
+      .then(rows => setProfiles(rows.filter(r => r.role === "customer")))
+      .catch(err => setError(err instanceof Error ? err.message : "Could not load customers."))
+      .finally(() => setLoading(false));
+  }, []);
+
+  const orderStats = (email: string) => {
+    const normalized = email.trim().toLowerCase();
+    const matched = orders.filter(o => o.email.trim().toLowerCase() === normalized);
+    const totalSpent = matched.reduce((sum, o) => sum + o.items.reduce((s, p) => s + p.price, 0) + (o.checkout?.fee ?? 0), 0);
+    return { count: matched.length, totalSpent };
+  };
+
+  const filtered = profiles.filter(c => {
+    if (propertyFilter !== "all" && (c.property || "Unspecified") !== propertyFilter) return false;
+    const q = search.trim().toLowerCase();
+    if (!q) return true;
+    return [c.name, c.email, c.mobile, c.address].join(" ").toLowerCase().includes(q);
+  });
+
+  return (
+    <section className="panel account-panel">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2>Customers</h2>
+          <p className="text-sm text-slate-500">Registered customer accounts and order totals.</p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            aria-label="Search customers"
+            className="min-h-10 rounded-lg border border-slate-300 px-3 text-sm"
+            placeholder="Search name, email, or phone"
+            value={search}
+            onChange={e => setSearch(e.target.value)}
+          />
+          <select
+            aria-label="Filter by property type"
+            className="min-h-10 rounded-lg border border-slate-300 px-2 text-sm"
+            value={propertyFilter}
+            onChange={e => setPropertyFilter(e.target.value)}
+          >
+            <option value="all">All properties ({profiles.length})</option>
+            <option value="Homeowner">Homeowner</option>
+            <option value="Condo Resident">Condo Resident</option>
+            <option value="Small Business">Small Business</option>
+          </select>
+        </div>
+      </div>
+      {error && <Alert tone="error">{error}</Alert>}
+      {loading ? (
+        <p className="text-sm text-slate-500">Loading customers…</p>
+      ) : filtered.length ? (
+        filtered.map(c => {
+          const stats = orderStats(c.email);
+          return (
+            <article className="order-row" key={c.id}>
+              <div>
+                <strong>{c.name || "Unnamed customer"}</strong>
+                <small>{c.email} · {c.mobile || "No mobile"}</small>
+                <span>{c.property || "Property not set"} · {c.address || "No saved address"}</span>
+              </div>
+              <div className="text-right">
+                <strong>{money(stats.totalSpent)}</strong>
+                <small className="block">{stats.count} {stats.count === 1 ? "order" : "orders"}</small>
+              </div>
+            </article>
+          );
+        })
+      ) : (
+        <p className="text-sm text-slate-500">No customers found.</p>
+      )}
+    </section>
+  );
+}
+
+function ReportsPanel({ products, orders, serviceRequests }: { products: Product[]; orders: Order[]; serviceRequests: ServiceRequestRecord[] }) {
+  const orderTotal = (o: Order) => o.items.reduce((sum, p) => sum + p.price, 0) + (o.checkout?.fee ?? 0);
+  const totalRevenue = orders.reduce((sum, o) => sum + orderTotal(o), 0);
+  const paidRevenue = orders.filter(o => o.paid).reduce((sum, o) => sum + orderTotal(o), 0);
+  const avgOrder = orders.length ? Math.round(totalRevenue / orders.length) : 0;
+  const installOrders = orders.filter(o => o.checkout?.installation).length;
+  const installRate = orders.length ? Math.round((installOrders / orders.length) * 100) : 0;
+  const inventoryValue = products.reduce((sum, p) => sum + p.price * p.stock, 0);
+
+  const byCategory = CATEGORIES.map(cat => {
+    const rev = orders.reduce((sum, o) => sum + o.items.filter(i => i.category === cat).reduce((s, i) => s + i.price, 0), 0);
+    return { cat, rev };
+  });
+  const maxCatRev = Math.max(1, ...byCategory.map(c => c.rev));
+
+  const productSalesMap = new Map<string, { name: string; units: number; revenue: number }>();
+  for (const o of orders) {
+    for (const item of o.items) {
+      const existing = productSalesMap.get(item.id) ?? { name: item.name, units: 0, revenue: 0 };
+      existing.units += 1;
+      existing.revenue += item.price;
+      productSalesMap.set(item.id, existing);
+    }
+  }
+  const topProducts = Array.from(productSalesMap.values()).sort((a, b) => b.revenue - a.revenue).slice(0, 6);
+
+  const downloadCsv = (filename: string, rows: string[][]) => {
+    const csv = rows.map(r => r.map(cell => `"${String(cell).replace(/"/g, '""')}"`).join(",")).join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const exportOrders = () => {
+    downloadCsv("pinoytech-orders.csv", [
+      ["Order ID", "Date", "Email", "Items", "Total (PHP)", "Paid", "Installation"],
+      ...orders.map(o => [o.id, o.date, o.email, String(o.items.length), String(orderTotal(o)), o.paid ? "Yes" : "No", o.checkout?.installation ? "Yes" : "No"]),
+    ]);
+  };
+
+  const exportInventory = () => {
+    downloadCsv("pinoytech-inventory.csv", [
+      ["ID", "Name", "Category", "Price (PHP)", "Stock", "Inventory Value (PHP)"],
+      ...products.map(p => [p.id, p.name, p.category, String(p.price), String(p.stock), String(p.price * p.stock)]),
+    ]);
+  };
+
+  return (
+    <>
+      <div className="section-title">
+        <div>
+          <h2>Reports & BI</h2>
+          <p>Live sales, installation attach rate, and inventory valuation across PinoyTech Solutions.</p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button variant="outline" onClick={exportOrders}>Export Orders CSV</Button>
+          <Button variant="outline" onClick={exportInventory}>Export Inventory CSV</Button>
+        </div>
+      </div>
+
+      <div className="metric-grid">
+        <div className="metric metric-blue">
+          <span>Total order revenue</span>
+          <strong>{money(totalRevenue)}</strong>
+          <small>{money(paidRevenue)} collected</small>
+        </div>
+        <div className="metric metric-amber">
+          <span>Average order value</span>
+          <strong>{money(avgOrder)}</strong>
+          <small>{orders.length} total orders</small>
+        </div>
+        <div className="metric metric-violet">
+          <span>Installation attach rate</span>
+          <strong>{installRate}%</strong>
+          <small>{installOrders} scheduled orders</small>
+        </div>
+        <div className="metric metric-rose">
+          <span>Inventory valuation</span>
+          <strong>{money(inventoryValue)}</strong>
+          <small>{serviceRequests.filter(r => r.status !== "Resolved").length} open service tickets</small>
+        </div>
+      </div>
+
+      <div className="dashboard-grid">
+        <section className="panel">
+          <h3>Revenue by category</h3>
+          <div className="mt-4 grid gap-3">
+            {byCategory.map(({ cat, rev }) => (
+              <div key={cat} className="grid gap-1">
+                <div className="flex justify-between text-sm">
+                  <span className="font-medium text-slate-700">{cat}</span>
+                  <strong>{money(rev)}</strong>
+                </div>
+                <div className="h-2.5 overflow-hidden rounded-full bg-slate-100">
+                  <div className="h-full rounded-full bg-blue-600" style={{ width: `${Math.round((rev / maxCatRev) * 100)}%` }} />
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <section className="panel">
+          <h3>Top-selling products</h3>
+          {topProducts.length ? (
+            <div className="mt-3 grid gap-2">
+              {topProducts.map(item => (
+                <div key={item.name} className="flex items-center justify-between border-b border-slate-100 py-2 text-sm last:border-b-0">
+                  <div>
+                    <strong className="block text-slate-900">{item.name}</strong>
+                    <small className="text-slate-500">{item.units} {item.units === 1 ? "unit" : "units"} sold</small>
+                  </div>
+                  <strong>{money(item.revenue)}</strong>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="mt-3 text-sm text-slate-500">No product sales recorded yet.</p>
+          )}
+        </section>
+      </div>
+    </>
+  );
+}
+
+function StaffPanel() {
+  const [profiles, setProfiles] = useState<AdminProfileRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  const [notice, setNotice] = useState<{ tone: "success" | "error"; text: string } | null>(null);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const rows = await fetchAllProfilesFromDb();
+      setProfiles(rows);
+    } catch (err) {
+      setNotice({ tone: "error", text: err instanceof Error ? err.message : "Could not load accounts." });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  const changeRole = async (p: AdminProfileRecord, nextRole: "admin" | "customer") => {
+    const actionLabel = nextRole === "admin" ? "Grant admin access to" : "Revoke admin access from";
+    if (!window.confirm(`${actionLabel} ${p.email || p.name}?`)) return;
+    setUpdatingId(p.id);
+    setNotice(null);
+    try {
+      await setUserRoleInDb(p.id, nextRole);
+      setProfiles(prev => prev.map(row => row.id === p.id ? { ...row, role: nextRole } : row));
+      setNotice({ tone: "success", text: `Updated ${p.email} to ${nextRole}.` });
+    } catch (err) {
+      setNotice({ tone: "error", text: err instanceof Error ? err.message : "Could not update role." });
+    } finally {
+      setUpdatingId(null);
+    }
+  };
+
+  const filtered = profiles.filter(p => {
+    const q = search.trim().toLowerCase();
+    if (!q) return true;
+    return [p.name, p.email, p.role].join(" ").toLowerCase().includes(q);
+  });
+
+  return (
+    <section className="panel account-panel">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2>Staff Management</h2>
+          <p className="text-sm text-slate-500">Manage administrator permissions across registered accounts.</p>
+        </div>
+        <input
+          aria-label="Search accounts"
+          className="min-h-10 rounded-lg border border-slate-300 px-3 text-sm"
+          placeholder="Search name or email"
+          value={search}
+          onChange={e => setSearch(e.target.value)}
+        />
+      </div>
+      {notice && <Alert tone={notice.tone}>{notice.text}</Alert>}
+      {loading ? (
+        <p className="text-sm text-slate-500">Loading accounts…</p>
+      ) : filtered.length ? (
+        filtered.map(p => (
+          <article className="order-row" key={p.id}>
+            <div>
+              <strong>{p.name || "Unnamed user"}</strong>
+              <small>{p.email} · Joined {new Date(p.created_at).toLocaleDateString("en-PH")}</small>
+            </div>
+            <div className="flex items-center gap-3">
+              <span className={`status-pill ${p.role === "admin" ? "!bg-blue-50 !text-blue-700" : "!bg-slate-100 !text-slate-600"}`}>
+                {p.role === "admin" ? "Administrator" : "Customer"}
+              </span>
+              {p.role === "admin" ? (
+                <Button
+                  variant="outline"
+                  disabled={updatingId === p.id}
+                  onClick={() => changeRole(p, "customer")}
+                >
+                  {updatingId === p.id ? "Updating…" : "Revoke Admin"}
+                </Button>
+              ) : (
+                <Button
+                  disabled={updatingId === p.id}
+                  onClick={() => changeRole(p, "admin")}
+                >
+                  {updatingId === p.id ? "Updating…" : "Grant Admin"}
+                </Button>
+              )}
+            </div>
+          </article>
+        ))
+      ) : (
+        <p className="text-sm text-slate-500">No matching accounts found.</p>
+      )}
+    </section>
+  );
+}
+
 function AdminModule({ name }: { name: string }) {
   const { products: PRODUCTS, orders, serviceRequests, markPaid, upsertProduct, deleteProduct, updateServiceRequestStatus, deleteServiceRequest } = useContext(Catalog);
   const [inventoryFilter, setInventoryFilter] = useState("all");
@@ -487,6 +1016,10 @@ function AdminModule({ name }: { name: string }) {
   if (name === "Orders") return <section className="panel account-panel"><h2>Storefront orders</h2>{notice && <Alert tone={notice.tone}>{notice.text}</Alert>}{orders.length ? orders.map(order => <article className="order-row" key={order.id}><div><strong>{order.id}</strong><small>{new Date(order.date).toLocaleDateString("en-PH")} · {order.items.length} items</small>{order.items.map((p,i)=><span key={i}>{p.name} · {sku(p)}</span>)}</div><strong>{money(order.items.reduce((sum,p)=>sum+p.price,0)+(order.checkout?.fee ?? 0))}</strong><div className="grid gap-2"><span className="status-pill">{paymentStatus(order)}</span>{order.checkout && <><small>{paymentLabel(order.checkout.payment)}</small>{isPaymentMethod(order.checkout.payment) && !order.paid && <Button variant="outline" onClick={async()=>{try {await markPaid(order.id);setNotice({tone:"success",text:`Payment recorded for ${order.id}.`});} catch {setNotice({tone:"error",text:"Could not save payment status. Try again."});}}}>Record payment</Button>}</>}</div></article>) : <p>No orders have been placed yet.</p>}</section>;
   if (name === "Installations") return <InstallationRequests orders={orders}/>;
   if (name === "Warranty & Service") return <section className="panel account-panel"><h2>Service requests</h2>{notice && <Alert tone={notice.tone}>{notice.text}</Alert>}{serviceRequests.length ? serviceRequests.map(req => <article className="order-row" key={req.id}><div><span>{req.order_id ?? "General inquiry"}</span><strong>{req.subject}</strong><small>{req.details}</small><small>{new Date(req.created_at).toLocaleDateString("en-PH")}</small></div><div className="flex flex-wrap items-center gap-2"><select aria-label={`Status for ${req.subject}`} className="min-h-10 rounded-lg border border-slate-300 bg-white px-2 text-sm" value={req.status} onChange={async e => { try { await updateServiceRequestStatus(req.id, e.target.value as ServiceRequestRecord["status"]); setNotice({tone:"success",text:"Service request updated."}); } catch { setNotice({tone:"error",text:"Could not update status."}); } }}><option value="Open">Open</option><option value="In Progress">In Progress</option><option value="Resolved">Resolved</option></select><button type="button" onClick={async () => { if (!window.confirm(`Delete service request "${req.subject}"?`)) return; try { await deleteServiceRequest(req.id); setNotice({tone:"success",text:"Service request deleted."}); } catch { setNotice({tone:"error",text:"Could not delete service request."}); } }} className="min-h-10 rounded-lg px-3 text-sm font-semibold text-rose-600 hover:bg-rose-50">Delete</button></div></article>) : <p>No service requests yet.</p>}</section>;
+  if (name === "Suppliers") return <SuppliersPanel />;
+  if (name === "Customers") return <CustomersPanel orders={orders} />;
+  if (name === "Reports & BI") return <ReportsPanel products={PRODUCTS} orders={orders} serviceRequests={serviceRequests} />;
+  if (name === "Staff Management") return <StaffPanel />;
   return <><div className="section-title"><div><h2>{name}</h2><p>Manage PinoyTech Solutions {name.toLowerCase()} in one place.</p></div>{productModule && <Button onClick={openCreate}>New {name.replace(/s$/, "")}</Button>}</div>
     {notice && <Alert tone={notice.tone}>{notice.text}</Alert>}
     {(creating || editing) && <section className="panel mb-5"><h3>{editing ? `Edit ${editing.name}` : "New Product"}</h3><form onSubmit={saveProduct} className="mt-4 grid gap-3">

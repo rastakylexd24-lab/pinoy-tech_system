@@ -37,6 +37,30 @@ export type AppProduct = {
   components?: string[];
 };
 
+export type SupplierRecord = {
+  id: string;
+  name: string;
+  contact_person: string;
+  email: string;
+  phone: string;
+  category: string;
+  lead_time_days: number;
+  status: "Active" | "Inactive";
+  notes: string;
+  created_at?: string;
+};
+
+export type AdminProfileRecord = {
+  id: string;
+  role: "customer" | "admin";
+  name: string;
+  email: string;
+  mobile: string;
+  property: string;
+  address: string;
+  created_at: string;
+};
+
 export type AppProfile = {
   name: string;
   email: string;
@@ -387,5 +411,58 @@ export async function saveStoreSettingsInDb(settings: StoreSettingsRecord): Prom
     ...settings,
     updated_at: new Date().toISOString(),
   });
+  if (error) throw error;
+}
+
+export async function fetchAllProfilesFromDb(): Promise<AdminProfileRecord[]> {
+  if (!supabase) return [];
+  const { data, error } = await supabase
+    .from("profiles")
+    .select("id, role, name, email, mobile, property, address, created_at")
+    .order("created_at", { ascending: false });
+  if (error) throw error;
+  return (data ?? []) as AdminProfileRecord[];
+}
+
+export async function setUserRoleInDb(userId: string, role: "customer" | "admin"): Promise<void> {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { error } = await supabase.rpc("set_user_role", {
+    p_user_id: userId,
+    p_role: role,
+  });
+  if (error) throw error;
+}
+
+export async function fetchSuppliersFromDb(): Promise<SupplierRecord[]> {
+  if (!supabase) return [];
+  const { data, error } = await supabase
+    .from("suppliers")
+    .select("id, name, contact_person, email, phone, category, lead_time_days, status, notes, created_at")
+    .order("name");
+  if (error) throw error;
+  return (data ?? []) as SupplierRecord[];
+}
+
+export async function upsertSupplierInDb(supplier: Omit<SupplierRecord, "id" | "created_at"> & { id?: string }): Promise<void> {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const payload = {
+    ...(supplier.id ? { id: supplier.id } : {}),
+    name: supplier.name.trim(),
+    contact_person: supplier.contact_person.trim(),
+    email: supplier.email.trim(),
+    phone: supplier.phone.trim(),
+    category: supplier.category,
+    lead_time_days: supplier.lead_time_days,
+    status: supplier.status,
+    notes: supplier.notes.trim(),
+    updated_at: new Date().toISOString(),
+  };
+  const { error } = await supabase.from("suppliers").upsert(payload);
+  if (error) throw error;
+}
+
+export async function deleteSupplierInDb(id: string): Promise<void> {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { error } = await supabase.from("suppliers").delete().eq("id", id);
   if (error) throw error;
 }
