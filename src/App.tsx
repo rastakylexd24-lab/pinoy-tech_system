@@ -1013,7 +1013,7 @@ function AdminModule({ name }: { name: string }) {
     }
   };
 
-  if (name === "Orders") return <section className="panel account-panel"><h2>Storefront orders</h2>{notice && <Alert tone={notice.tone}>{notice.text}</Alert>}{orders.length ? orders.map(order => <article className="order-row" key={order.id}><div><strong>{order.id}</strong><small>{new Date(order.date).toLocaleDateString("en-PH")} · {order.items.length} {order.items.length === 1 ? "item" : "items"}</small>{groupOrderItems(order.items).map(({ product: p, qty })=><span key={p.id}>{qty}× {p.name} · {sku(p)}</span>)}</div><strong>{money(order.items.reduce((sum,p)=>sum+p.price,0)+(order.checkout?.fee ?? 0))}</strong><div className="grid gap-2"><span className="status-pill">{paymentStatus(order)}</span>{order.checkout && <><small>{paymentLabel(order.checkout.payment)}</small>{isPaymentMethod(order.checkout.payment) && !order.paid && <Button variant="outline" onClick={async()=>{try {await markPaid(order.id);setNotice({tone:"success",text:`Payment recorded for ${order.id}.`});} catch {setNotice({tone:"error",text:"Could not save payment status. Try again."});}}}>Record payment</Button>}</>}</div></article>) : <p>No orders have been placed yet.</p>}</section>;
+  if (name === "Orders") return <section className="panel account-panel"><h2>Storefront orders</h2>{notice && <Alert tone={notice.tone}>{notice.text}</Alert>}{orders.length ? orders.map(order => <article className="order-row" key={order.id}><div><strong>{order.id}</strong><small>{new Date(order.date).toLocaleDateString("en-PH")} · {order.items.length} items</small>{order.items.map((p,i)=><span key={i}>{p.name} · {sku(p)}</span>)}</div><strong>{money(order.items.reduce((sum,p)=>sum+p.price,0)+(order.checkout?.fee ?? 0))}</strong><div className="grid gap-2"><span className="status-pill">{paymentStatus(order)}</span>{order.checkout && <><small>{paymentLabel(order.checkout.payment)}</small>{isPaymentMethod(order.checkout.payment) && !order.paid && <Button variant="outline" onClick={async()=>{try {await markPaid(order.id);setNotice({tone:"success",text:`Payment recorded for ${order.id}.`});} catch {setNotice({tone:"error",text:"Could not save payment status. Try again."});}}}>Record payment</Button>}</>}</div></article>) : <p>No orders have been placed yet.</p>}</section>;
   if (name === "Installations") return <InstallationRequests orders={orders}/>;
   if (name === "Warranty & Service") return <section className="panel account-panel"><h2>Service requests</h2>{notice && <Alert tone={notice.tone}>{notice.text}</Alert>}{serviceRequests.length ? serviceRequests.map(req => <article className="order-row" key={req.id}><div><span>{req.order_id ?? "General inquiry"}</span><strong>{req.subject}</strong><small>{req.details}</small><small>{new Date(req.created_at).toLocaleDateString("en-PH")}</small></div><div className="flex flex-wrap items-center gap-2"><select aria-label={`Status for ${req.subject}`} className="min-h-10 rounded-lg border border-slate-300 bg-white px-2 text-sm" value={req.status} onChange={async e => { try { await updateServiceRequestStatus(req.id, e.target.value as ServiceRequestRecord["status"]); setNotice({tone:"success",text:"Service request updated."}); } catch { setNotice({tone:"error",text:"Could not update status."}); } }}><option value="Open">Open</option><option value="In Progress">In Progress</option><option value="Resolved">Resolved</option></select><button type="button" onClick={async () => { if (!window.confirm(`Delete service request "${req.subject}"?`)) return; try { await deleteServiceRequest(req.id); setNotice({tone:"success",text:"Service request deleted."}); } catch { setNotice({tone:"error",text:"Could not delete service request."}); } }} className="min-h-10 rounded-lg px-3 text-sm font-semibold text-rose-600 hover:bg-rose-50">Delete</button></div></article>) : <p>No service requests yet.</p>}</section>;
   if (name === "Suppliers") return <SuppliersPanel />;
@@ -1180,9 +1180,6 @@ function PurchaseActions({ product, add, configurable = false }: { product:Produ
     setError("");
   };
 
-  const selectedQty = Math.max(1, Number(qty) || 1);
-  const lineTotal = product.price * selectedQty;
-
   return <div className="grid min-w-0 gap-2">
     {configurable && <div className="grid gap-3 text-sm text-slate-800">
       {hasOptions && <fieldset className="grid gap-1.5">
@@ -1199,17 +1196,12 @@ function PurchaseActions({ product, add, configurable = false }: { product:Produ
           ))}
         </div>
       </fieldset>}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3">
-          <span className="font-semibold">Quantity</span>
-          <div className="inline-flex items-center overflow-hidden rounded-lg border border-slate-400 bg-white">
-            <button type="button" aria-label="Decrease quantity" disabled={!product.stock || Number(qty) <= 1} onClick={()=>stepQty(-1)} className="grid min-h-11 w-10 place-items-center text-base font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-40">−</button>
-            <input type="number" min={1} max={product.stock || 1} step={1} inputMode="numeric" aria-label="Quantity" value={qty} disabled={!product.stock} onChange={event=>{setQty(event.target.value);setError("");}} className="min-h-11 w-14 border-x border-slate-300 text-center font-semibold focus-visible:outline-2 focus-visible:outline-blue-700"/>
-            <button type="button" aria-label="Increase quantity" disabled={!product.stock || Number(qty) >= product.stock} onClick={()=>stepQty(1)} className="grid min-h-11 w-10 place-items-center text-base font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-40">+</button>
-          </div>
-        </div>
-        <div className="text-sm font-semibold text-slate-700">
-          Total: <strong className="text-base text-blue-800">{money(lineTotal)}</strong>
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="font-semibold">Quantity</span>
+        <div className="inline-flex items-center overflow-hidden rounded-lg border border-slate-400 bg-white">
+          <button type="button" aria-label="Decrease quantity" disabled={!product.stock || Number(qty) <= 1} onClick={()=>stepQty(-1)} className="grid min-h-11 w-10 place-items-center text-base font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-40">−</button>
+          <input type="number" min={1} max={product.stock || 1} step={1} inputMode="numeric" aria-label="Quantity" value={qty} disabled={!product.stock} onChange={event=>{setQty(event.target.value);setError("");}} className="min-h-11 w-14 border-x border-slate-300 text-center font-semibold focus-visible:outline-2 focus-visible:outline-blue-700"/>
+          <button type="button" aria-label="Increase quantity" disabled={!product.stock || Number(qty) >= product.stock} onClick={()=>stepQty(1)} className="grid min-h-11 w-10 place-items-center text-base font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-40">+</button>
         </div>
       </div>
     </div>}
@@ -1247,10 +1239,6 @@ function PurchaseActions({ product, add, configurable = false }: { product:Produ
               <input type="number" min={1} max={product.stock || 1} step={1} inputMode="numeric" aria-label="Quantity" value={qty} onChange={event=>{setQty(event.target.value);setError("");}} className="min-h-11 w-14 border-x border-slate-300 text-center font-semibold"/>
               <button type="button" aria-label="Increase quantity" disabled={Number(qty) >= product.stock} onClick={()=>stepQty(1)} className="grid min-h-11 w-10 place-items-center text-base font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-40">+</button>
             </div>
-          </div>
-          <div className="flex items-center justify-between rounded-xl bg-slate-50 px-3.5 py-2.5 text-sm">
-            <span className="font-medium text-slate-600">Product total ({selectedQty} {selectedQty === 1 ? "item" : "items"})</span>
-            <strong className="text-base font-bold text-blue-800">{money(lineTotal)}</strong>
           </div>
           {error && <p className="text-sm text-red-800" role="alert">{error}</p>}
           <Button className="full" onClick={confirmModal}>{pickerMode === "checkout" ? "Continue to Checkout" : "Add to Cart"}</Button>
@@ -1537,34 +1525,23 @@ function Checkout({ go, cart, installationRequested, authed, profile, signOut, p
     </div></div></main>;
 }
 
-function groupOrderItems(items: Product[]) {
-  const grouped = new Map<string, { product: Product; qty: number }>();
-  for (const product of items) {
-    const existing = grouped.get(product.id);
-    if (existing) existing.qty += 1;
-    else grouped.set(product.id, { product, qty: 1 });
-  }
-  return Array.from(grouped.values());
-}
-
 function OrderConfirmation({ go, order }: { go:(p:string)=>void; order:Order }) {
   const total = order.items.reduce((sum, product)=>sum+product.price,0) + (order.checkout?.fee ?? 0);
   const method = order.checkout?.delivery ?? "Standard";
-  const groupedItems = groupOrderItems(order.items);
   return <main className="min-h-screen bg-slate-50 px-4 py-8 sm:py-12"><div className="mx-auto max-w-2xl"><Logo/><section className="mt-8 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-9" aria-labelledby="confirmed-heading">
     <div className="text-center"><div className="mx-auto mb-5 grid size-16 place-items-center rounded-full bg-blue-50 text-blue-800"><Icon name="check" size={32}/></div><div className="eyebrow">ORDER CONFIRMED</div><h1 id="confirmed-heading" className="mt-2 text-3xl font-bold tracking-tight text-slate-950 sm:text-4xl">Thank you for your order.</h1><p className="mt-3 text-sm text-slate-600">Your order was placed. This checkout does not collect payments.</p></div>
     <dl className="my-6 grid gap-4 rounded-2xl bg-blue-50 p-4 text-sm text-blue-950 sm:grid-cols-2 sm:p-5"><div><dt>Order number</dt><dd className="mt-1 break-words font-bold">{order.id}</dd></div><div><dt>Estimated arrival</dt><dd className="mt-1 font-bold">{arrival(order.date,method)}</dd></div><div><dt>Payment method</dt><dd className="mt-1 font-bold">{paymentLabel(order.checkout?.payment)} · {paymentStatus(order)}</dd></div><div><dt>Status</dt><dd className="mt-1 font-bold">Order placed</dd></div>{order.checkout?.installation && <div className="sm:col-span-2"><dt>Requested installation · Pending confirmation</dt><dd className="mt-1 font-bold">{order.checkout.installation.date} · {order.checkout.installation.slot}</dd></div>}</dl>
-    <ul className="divide-y divide-slate-200">{groupedItems.map(({ product, qty })=><li key={product.id} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 py-3 text-sm"><ProductThumb product={product}/><div><span className="block font-semibold text-slate-900">{product.name}</span><small className="text-xs text-slate-500">Qty {qty} · {money(product.price)} each</small></div><strong>{money(product.price * qty)}</strong></li>)}</ul>
+    <ul className="divide-y divide-slate-200">{order.items.map((product,i)=><li key={i} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 py-3 text-sm"><ProductThumb product={product}/><span>{product.name}</span><strong>{money(product.price)}</strong></li>)}</ul>
     <div className="mt-3 flex justify-between gap-2 border-t border-slate-200 pt-4 text-sm"><span>Delivery fee</span><strong>{order.checkout?.fee ? money(order.checkout.fee) : "Free"}</strong></div><div className="mt-3 flex justify-between gap-2 text-lg font-bold"><span>Total</span><strong>{money(total)}</strong></div>
     <div className="mt-6 grid gap-3 sm:grid-cols-2"><Button onClick={()=>go(`/track/${order.id}`)}>Track Order</Button><Button variant="outline" onClick={()=>go("/account?tab=orders")}>View My Orders</Button></div>
   </section></div></main>;
 }
 
 function Tracking({ go, order }: { go:(p:string)=>void; order:Order }) {
-  const orderItems = groupOrderItems(order.items);
+  const orderItems = order.items;
   const formatDate = (days: number) => new Date(Date.parse(order.date) + days * 86400000).toLocaleDateString("en-PH", {month:"short",day:"numeric",year:"numeric"});
   const steps=["Order Placed","Processing","Shipped","Delivered"];
-  return <main className="store-page"><header className="simple-header"><Logo/><Button variant="outline" onClick={()=>go("/account?tab=orders")}>My Orders</Button></header><section className="standard-page tracking"><button className="back-link" onClick={()=>go("/account?tab=orders")}><Icon name="back"/> Back to orders</button><div className="page-heading"><div className="eyebrow">ORDER {order.id}</div><h1>Your order is processing</h1><p>Estimated delivery: {arrival(order.date,order.checkout?.delivery ?? "Standard")}</p></div><div className="tracking-steps">{steps.map((s,i)=><div className={i<2?"done":""} key={s}><span>{i<2?<Icon name="check"/>:i+1}</span><strong>{s}</strong><small>{i===0?formatDate(0):i===1?"In progress":"Pending"}</small></div>)}</div><section className="panel tracking-panel"><h2>Items in this order</h2><div className="tracking-products">{orderItems.map(({ product, qty }) => <div key={product.id}><ProductThumb product={product}/><span>{product.name} × {qty}</span></div>)}</div><p>Your PinoyTech order is being prepared. We’ll notify you when it has shipped.</p></section></section></main>;
+  return <main className="store-page"><header className="simple-header"><Logo/><Button variant="outline" onClick={()=>go("/account?tab=orders")}>My Orders</Button></header><section className="standard-page tracking"><button className="back-link" onClick={()=>go("/account?tab=orders")}><Icon name="back"/> Back to orders</button><div className="page-heading"><div className="eyebrow">ORDER {order.id}</div><h1>Your order is processing</h1><p>Estimated delivery: {arrival(order.date,order.checkout?.delivery ?? "Standard")}</p></div><div className="tracking-steps">{steps.map((s,i)=><div className={i<2?"done":""} key={s}><span>{i<2?<Icon name="check"/>:i+1}</span><strong>{s}</strong><small>{i===0?formatDate(0):i===1?"In progress":"Pending"}</small></div>)}</div><section className="panel tracking-panel"><h2>Items in this order</h2><div className="tracking-products">{orderItems.map((product,i) => <div key={i}><ProductThumb product={product}/><span>{product.name}</span></div>)}</div><p>Your PinoyTech order is being prepared. We’ll notify you when it has shipped.</p></section></section></main>;
 }
 
 function InstallationRequests({orders}:{orders:Order[]}) {
