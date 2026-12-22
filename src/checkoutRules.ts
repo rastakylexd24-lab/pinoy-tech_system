@@ -38,7 +38,12 @@ export const PROPERTIES = ["Homeowner", "Condo Resident", "Small Business"];
 export const localDate = (date: Date) => new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0,10);
 export const firstInstallationDate = (now:Date, method:keyof typeof DELIVERY) => localDate(new Date(now.getFullYear(),now.getMonth(),now.getDate()+DELIVERY[method].days[1]));
 export const initialPayment = (method?:string) => method === "Cash on Delivery" ? "Due on delivery" : method === "GCash" ? "Awaiting payment" : "Not recorded";
-export const paymentStatus = (order:{checkout?:CheckoutDetails; paid?:boolean}) => order.paid ? "Paid" : initialPayment(order.checkout?.payment);
+export const paymentStatus = (order:{checkout?:CheckoutDetails; paid?:boolean; status?:string}) => {
+  if (order.checkout?.payment === "Cash on Delivery" && (order.status === "To Pay" || order.status === "To Ship" || order.status === "Processing")) {
+    return "Due on delivery";
+  }
+  return order.paid ? "Paid" : initialPayment(order.checkout?.payment);
+};
 export function validateCheckout(details:CheckoutDetails, eligible:boolean, occupied:CheckoutDetails["installation"][], now:Date) {
   if (!Object.prototype.hasOwnProperty.call(DELIVERY, details.delivery) || !isPaymentMethod(details.payment)) return "Select a valid delivery and payment method.";
   if (details.fee !== DELIVERY[details.delivery].fee) return "The delivery fee changed. Review your order and try again.";

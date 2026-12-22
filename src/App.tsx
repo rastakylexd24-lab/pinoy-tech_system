@@ -14,12 +14,15 @@ import {
   deleteSupplierInDb,
   fetchAllProfilesFromDb,
   fetchCartFromDb,
+  fetchOrderStatusCountsFromDb,
   fetchOrdersFromDb,
+  fetchOrdersPageFromDb,
   fetchProductsFromDb,
   fetchProfileFromDb,
   fetchServiceRequestsFromDb,
   fetchStoreSettingsFromDb,
   fetchSuppliersFromDb,
+  formatDbError,
   markOrderPaidInDb,
   placeOrderInDb,
   saveStoreSettingsInDb,
@@ -969,7 +972,7 @@ function StaffPanel() {
 }
 
 function AdminOrdersPanel({
-  orders,
+  orders: fallbackOrders,
   markPaid,
   adminUpdateOrderStatus,
 }: {
@@ -977,11 +980,52 @@ function AdminOrdersPanel({
   markPaid: (id: string) => Promise<void>;
   adminUpdateOrderStatus: (id: string, status: OrderStatus) => Promise<void>;
 }) {
+  const PAGE_SIZE = 20;
   const [statusFilter, setStatusFilter] = useState<"All" | OrderStatus>("All");
+  const [page, setPage] = useState(1);
+  const [pagedOrders, setPagedOrders] = useState<Order[]>(fallbackOrders);
+  const [totalFiltered, setTotalFiltered] = useState(fallbackOrders.length);
+  const [statusCounts, setStatusCounts] = useState<Record<"All" | OrderStatus, number>>({
+    All: fallbackOrders.length,
+    "To Pay": fallbackOrders.filter(o => normalizeOrderStatus(o.status) === "To Pay").length,
+    "To Ship": fallbackOrders.filter(o => normalizeOrderStatus(o.status) === "To Ship").length,
+    "To Receive": fallbackOrders.filter(o => normalizeOrderStatus(o.status) === "To Receive").length,
+    Completed: fallbackOrders.filter(o => normalizeOrderStatus(o.status) === "Completed").length,
+    Cancelled: fallbackOrders.filter(o => normalizeOrderStatus(o.status) === "Cancelled").length,
+  });
+  const [loadingPage, setLoadingPage] = useState(false);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ tone: "success" | "error"; text: string } | null>(null);
 
-  const filtered = orders.filter(o => statusFilter === "All" || normalizeOrderStatus(o.status) === statusFilter);
+  const loadOrdersPage = async (targetPage = page, targetFilter = statusFilter) => {
+    if (!isSupabaseConfigured) {
+      const localFiltered = fallbackOrders.filter(o => targetFilter === "All" || normalizeOrderStatus(o.status) === targetFilter);
+      setTotalFiltered(localFiltered.length);
+      setPagedOrders(localFiltered.slice((targetPage - 1) * PAGE_SIZE, targetPage * PAGE_SIZE));
+      return;
+    }
+    setLoadingPage(true);
+    try {
+      const [pageRes, countsRes] = await Promise.all([
+        fetchOrdersPageFromDb({ page: targetPage, pageSize: PAGE_SIZE, statusFilter: targetFilter }),
+        fetchOrderStatusCountsFromDb(),
+      ]);
+      setPagedOrders(pageRes.orders);
+      setTotalFiltered(pageRes.total);
+      setStatusCounts(countsRes);
+    } catch (err) {
+      setNotice({ tone: "error", text: formatDbError(err, "Could not load orders.") });
+    } finally {
+      setLoadingPage(false);
+    }
+  };
+
+  useEffect(() => {
+    loadOrdersPage(page, statusFilter);
+  }, [page, statusFilter, fallbackOrders]);
+
+  const totalPages = Math.max(1, Math.ceil(totalFiltered / PAGE_SIZE));
+
   const summarizeItems = (items: Product[]) => {
     const grouped = new Map<string, { product: Product; qty: number }>();
     for (const p of items) {
@@ -1000,106 +1044,132 @@ function AdminOrdersPanel({
           <p className="text-sm text-slate-500">Review customer orders and update fulfillment status.</p>
         </div>
         <div className="flex flex-wrap gap-1.5">
-          {(["All", ...ORDER_STATUSES] as const).map(tab => {
-            const count = tab === "All" ? orders.length : orders.filter(o => normalizeOrderStatus(o.status) === tab).length;
-            return (
-              <button
-                key={tab}
-                type="button"
-                onClick={() => setStatusFilter(tab)}
-                className={`min-h-9 rounded-full border px-3 text-xs font-bold transition ${
-                  statusFilter === tab
-                    ? "border-blue-700 bg-blue-700 text-white"
-                    : "border-slate-300 bg-white text-slate-700 hover:border-slate-400"
-                }`}
-              >
-                {tab} ({count})
-              </button>
-            );
-          })}
+          {(["All", ...ORDER_STATUSES] as const).map(tab => (
+            <button
+              key={tab}
+              type="button"
+              onClick={() => { setStatusFilter(tab); setPage(1); }}
+              className={`min-h-9 rounded-full border px-3 text-xs font-bold transition ${
+                statusFilter === tab
+                  ? "border-blue-700 bg-blue-700 text-white"
+                  : "border-slate-300 bg-white text-slate-700 hover:border-slate-400"
+              }`}
+            >
+              {tab} ({statusCounts[tab]})
+            </button>
+          ))}
         </div>
       </div>
       {notice && <Alert tone={notice.tone}>{notice.text}</Alert>}
-      {filtered.length ? (
-        filtered.map(order => {
-          const currentStatus = normalizeOrderStatus(order.status);
-          const total = order.items.reduce((sum, p) => sum + p.price, 0) + (order.checkout?.fee ?? 0);
-          return (
-            <article className="order-row" key={order.id}>
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <strong>{order.id}</strong>
-                  <span className={`status-pill ${orderStatusPillClass(currentStatus)}`}>{currentStatus}</span>
-                </div>
-                <small>
-                  {new Date(order.date).toLocaleDateString("en-PH")} · {order.checkout?.contact.name || order.email} ·{" "}
-                  {order.checkout?.contact.mobile || "No phone"}
-                </small>
-                {order.checkout?.address && (
+      {loadingPage ? (
+        <p className="py-4 text-sm text-slate-500">Loading orders…</p>
+      ) : pagedOrders.length ? (
+        <>
+          {pagedOrders.map(order => {
+            const currentStatus = normalizeOrderStatus(order.status);
+            const itemsSubtotal = order.items.reduce((sum, p) => sum + p.price, 0);
+            const shippingFee = order.checkout?.fee ?? 0;
+            const total = itemsSubtotal + shippingFee;
+            const canRecordPayment = isPaymentMethod(order.checkout?.payment) &&
+              !order.paid &&
+              currentStatus !== "Cancelled" &&
+              (order.checkout?.payment !== "Cash on Delivery" || currentStatus === "To Receive" || currentStatus === "Completed");
+            return (
+              <article className="order-row" key={order.id}>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <strong>{order.id}</strong>
+                    <span className={`status-pill ${orderStatusPillClass(currentStatus)}`}>{currentStatus}</span>
+                  </div>
                   <small>
-                    {order.checkout.address.street}, {order.checkout.address.barangay}, {order.checkout.address.city}
+                    {new Date(order.date).toLocaleDateString("en-PH")} · {order.checkout?.contact.name || order.email} ·{" "}
+                    {order.checkout?.contact.mobile || "No phone"}
                   </small>
-                )}
-                {summarizeItems(order.items).map(({ product, qty }) => (
-                  <span key={product.id}>
-                    {qty}× {product.name} · {money(product.price * qty)}
-                  </span>
-                ))}
-              </div>
-              <strong>{money(total)}</strong>
-              <div className="grid gap-2">
-                <label className="text-xs font-semibold text-slate-600">
-                  Order status
-                  <select
-                    aria-label={`Order status for ${order.id}`}
-                    disabled={updatingId === order.id || currentStatus === "Cancelled"}
-                    className="mt-1 block min-h-10 w-full rounded-lg border border-slate-300 bg-white px-2 text-sm font-semibold text-slate-900 disabled:bg-slate-100"
-                    value={currentStatus}
-                    onChange={async e => {
-                      const next = e.target.value as OrderStatus;
-                      if (next === "Cancelled" && !window.confirm(`Cancel order ${order.id} and restore item stock?`)) return;
-                      setUpdatingId(order.id);
-                      setNotice(null);
-                      try {
-                        await adminUpdateOrderStatus(order.id, next);
-                        setNotice({ tone: "success", text: `Updated ${order.id} to ${next}.` });
-                      } catch (err) {
-                        setNotice({ tone: "error", text: err instanceof Error ? err.message : "Could not update order status." });
-                      } finally {
-                        setUpdatingId(null);
-                      }
-                    }}
-                  >
-                    {ORDER_STATUSES.map(st => (
-                      <option key={st} value={st}>{st}</option>
-                    ))}
-                  </select>
-                </label>
-                <span className="status-pill">{paymentStatus(order)}</span>
-                {order.checkout && (
-                  <>
-                    <small>{paymentLabel(order.checkout.payment)}</small>
-                    {isPaymentMethod(order.checkout.payment) && !order.paid && currentStatus !== "Cancelled" && (
-                      <Button
-                        variant="outline"
-                        onClick={async () => {
+                  {order.checkout?.address && (
+                    <small>
+                      {order.checkout.address.street}, {order.checkout.address.barangay}, {order.checkout.address.city}
+                    </small>
+                  )}
+                  {summarizeItems(order.items).map(({ product, qty }) => (
+                    <span key={product.id}>
+                      {qty}× {product.name} · {money(product.price * qty)}
+                    </span>
+                  ))}
+                  <small>Items subtotal: {money(itemsSubtotal)} · Shipping fee: {shippingFee ? money(shippingFee) : "Free"}</small>
+                </div>
+                <strong>{money(total)}</strong>
+                <div className="grid min-w-[200px] gap-2">
+                  <label className="text-xs font-semibold text-slate-600">
+                    Order status
+                    <div className="relative mt-1">
+                      <select
+                        aria-label={`Order status for ${order.id}`}
+                        disabled={updatingId === order.id || currentStatus === "Cancelled"}
+                        className="block min-h-10 w-full appearance-none rounded-lg border border-slate-300 bg-white py-2 pl-3 pr-9 text-sm font-semibold text-slate-900 disabled:bg-slate-100"
+                        value={currentStatus}
+                        onChange={async e => {
+                          const next = e.target.value as OrderStatus;
+                          if (next === "Cancelled" && !window.confirm(`Cancel order ${order.id} and restore item stock?`)) return;
+                          setUpdatingId(order.id);
+                          setNotice(null);
                           try {
-                            await markPaid(order.id);
-                            setNotice({ tone: "success", text: `Payment recorded for ${order.id}.` });
-                          } catch {
-                            setNotice({ tone: "error", text: "Could not save payment status. Try again." });
+                            await adminUpdateOrderStatus(order.id, next);
+                            await loadOrdersPage(page, statusFilter);
+                            setNotice({ tone: "success", text: `Updated ${order.id} to ${next}.` });
+                          } catch (err) {
+                            setNotice({ tone: "error", text: formatDbError(err, "Could not update order status.") });
+                          } finally {
+                            setUpdatingId(null);
                           }
                         }}
                       >
-                        Record payment
-                      </Button>
-                    )}
-                  </>
-                )}
+                        {ORDER_STATUSES.map(st => (
+                          <option key={st} value={st}>{st}</option>
+                        ))}
+                      </select>
+                      <svg aria-hidden="true" viewBox="0 0 20 20" fill="currentColor" className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500">
+                        <path fillRule="evenodd" d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 11.168l3.71-3.938a.75.75 0 1 1 1.08 1.04l-4.25 4.5a.75.75 0 0 1-1.08 0l-4.25-4.5a.75.75 0 0 1 .02-1.06Z" clipRule="evenodd" />
+                      </svg>
+                    </div>
+                  </label>
+                  <span className="status-pill">{paymentStatus(order)}</span>
+                  {order.checkout && (
+                    <>
+                      <small>{paymentLabel(order.checkout.payment)}</small>
+                      {canRecordPayment && (
+                        <Button
+                          variant="outline"
+                          onClick={async () => {
+                            try {
+                              await markPaid(order.id);
+                              await loadOrdersPage(page, statusFilter);
+                              setNotice({ tone: "success", text: `Payment recorded for ${order.id}.` });
+                            } catch (err) {
+                              setNotice({ tone: "error", text: formatDbError(err, "Could not save payment status. Try again.") });
+                            }
+                          }}
+                        >
+                          Record payment
+                        </Button>
+                      )}
+                    </>
+                  )}
+                </div>
+              </article>
+            );
+          })}
+          {totalPages > 1 && (
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4 text-sm">
+              <span className="text-slate-600">
+                Page {page} of {totalPages} ({totalFiltered} orders)
+              </span>
+              <div className="flex gap-2">
+                <Button variant="outline" disabled={page <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>Previous</Button>
+                <Button variant="outline" disabled={page >= totalPages} onClick={() => setPage(p => Math.min(totalPages, p + 1))}>Next</Button>
               </div>
-            </article>
-          );
-        })
+            </div>
+          )}
+        </>
       ) : (
         <p>No orders match this status.</p>
       )}
@@ -1114,17 +1184,17 @@ function AdminModule({ name }: { name: string }) {
   const [editing, setEditing] = useState<Product | null>(null);
   const [creating, setCreating] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [form, setForm] = useState({ id: "", name: "", category: CATEGORIES[0], price: "", stock: "", warranty: "12", description: "", eligible: false });
+  const [form, setForm] = useState({ id: "", name: "", category: CATEGORIES[0], price: "", stock: "", warranty: "12", description: "", image: "/products/image-unavailable.svg", eligible: false });
   const productModule = ["Products", "Inventory"].includes(name);
 
   const openCreate = () => {
-    setForm({ id: "", name: "", category: CATEGORIES[0], price: "999", stock: "10", warranty: "12", description: "", eligible: false });
+    setForm({ id: "", name: "", category: CATEGORIES[0], price: "999", stock: "10", warranty: "12", description: "", image: "/products/image-unavailable.svg", eligible: false });
     setEditing(null);
     setCreating(true);
     setNotice(null);
   };
   const openEdit = (p: Product) => {
-    setForm({ id: p.id, name: p.name, category: p.category, price: String(p.price), stock: String(p.stock), warranty: String(p.warranty ?? 12), description: p.description, eligible: p.eligible });
+    setForm({ id: p.id, name: p.name, category: p.category, price: String(p.price), stock: String(p.stock), warranty: String(p.warranty ?? 12), description: p.description, image: p.image || "/products/image-unavailable.svg", eligible: p.eligible });
     setCreating(false);
     setEditing(p);
     setNotice(null);
@@ -1154,6 +1224,7 @@ function AdminModule({ name }: { name: string }) {
         stock,
         warranty: Number.isInteger(warranty) && warranty >= 0 ? warranty : 12,
         description: form.description.trim(),
+        image: form.image.trim() || "/products/image-unavailable.svg",
         eligible: form.eligible,
       });
       setNotice({ tone: "success", text: editing ? `Updated ${form.name.trim()}.` : `Created ${form.name.trim()}.` });
@@ -1194,6 +1265,7 @@ function AdminModule({ name }: { name: string }) {
         <Field label="Warranty (months)" type="number" min={0} value={form.warranty} onChange={e=>setForm({...form,warranty:e.target.value})}/>
       </div>
       <Field label="Description" value={form.description} onChange={e=>setForm({...form,description:e.target.value})}/>
+      <Field label="Image path or URL (upload files to public/products/)" value={form.image} onChange={e=>setForm({...form,image:e.target.value})} placeholder="/products/your-image.png"/>
       <label className="checkbox"><input type="checkbox" checked={form.eligible} onChange={e=>setForm({...form,eligible:e.target.checked})}/> Eligible for professional installation</label>
       <div className="flex gap-2"><Button disabled={saving}>{saving ? "Saving…" : "Save Product"}</Button><Button type="button" variant="outline" onClick={()=>{setCreating(false);setEditing(null);}}>Cancel</Button></div>
     </form></section>}
@@ -1271,7 +1343,9 @@ const imageDetails: Record<string, string> = {
 };
 
 function ProductImage({ product }: { product: Product }) {
-  const source = SEED.find(item => item.id === product.id)?.image ?? product.image;
+  const { products } = useContext(Catalog);
+  const catalogMatch = products.find(item => item.id === product.id);
+  const source = catalogMatch?.image ?? SEED.find(item => item.id === product.id)?.image ?? product.image;
   const [failedSource, setFailedSource] = useState<string>();
   const unavailable = source === failedSource;
   return <img
@@ -1799,7 +1873,9 @@ function OrdersPage({
             {filtered.map(order => {
               const status = normalizeOrderStatus(order.status);
               const grouped = groupOrderItems(order.items);
-              const total = order.items.reduce((sum, p) => sum + p.price, 0) + (order.checkout?.fee ?? 0);
+              const itemsSubtotal = order.items.reduce((sum, p) => sum + p.price, 0);
+              const shippingFee = order.checkout?.fee ?? 0;
+              const total = itemsSubtotal + shippingFee;
               const canCancel = status === "To Pay" || status === "To Ship";
               const canReceive = status === "To Receive";
               return (
@@ -1827,9 +1903,12 @@ function OrdersPage({
 
                   <div className="mt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
                     <div className="text-sm">
+                      <div className="text-xs text-slate-500">
+                        Items: {money(itemsSubtotal)} · Shipping fee: {shippingFee ? money(shippingFee) : "Free"}
+                      </div>
                       <span className="text-slate-600">Order Total: </span>
                       <strong className="text-lg font-extrabold text-blue-800">{money(total)}</strong>
-                      <span className="ml-2 text-xs text-slate-500">({paymentLabel(order.checkout?.payment)})</span>
+                      <span className="ml-2 text-xs text-slate-500">({paymentLabel(order.checkout?.payment)} · {paymentStatus(order)})</span>
                     </div>
                     <div className="flex flex-wrap gap-2">
                       {canCancel && (
@@ -1844,7 +1923,7 @@ function OrdersPage({
                               await cancelOrder(order.id);
                               setNotice({ tone: "success", text: `Order ${order.id} cancelled and stock restored.` });
                             } catch (err) {
-                              setNotice({ tone: "error", text: err instanceof Error ? err.message : "Could not cancel order." });
+                              setNotice({ tone: "error", text: formatDbError(err, "Could not cancel order.") });
                             } finally {
                               setBusyId(null);
                             }
@@ -1863,7 +1942,7 @@ function OrdersPage({
                               await confirmOrderReceived(order.id);
                               setNotice({ tone: "success", text: `Order ${order.id} marked as completed.` });
                             } catch (err) {
-                              setNotice({ tone: "error", text: err instanceof Error ? err.message : "Could not confirm order." });
+                              setNotice({ tone: "error", text: formatDbError(err, "Could not confirm order.") });
                             } finally {
                               setBusyId(null);
                             }
@@ -2018,7 +2097,7 @@ function Tracking({
                       await cancelOrder(order.id);
                       setNotice({ tone: "success", text: "Order cancelled and stock restored." });
                     } catch (err) {
-                      setNotice({ tone: "error", text: err instanceof Error ? err.message : "Could not cancel order." });
+                      setNotice({ tone: "error", text: formatDbError(err, "Could not cancel order.") });
                     } finally {
                       setBusy(false);
                     }
@@ -2037,7 +2116,7 @@ function Tracking({
                       await confirmOrderReceived(order.id);
                       setNotice({ tone: "success", text: "Order marked as completed. Thank you!" });
                     } catch (err) {
-                      setNotice({ tone: "error", text: err instanceof Error ? err.message : "Could not confirm order." });
+                      setNotice({ tone: "error", text: formatDbError(err, "Could not confirm order.") });
                     } finally {
                       setBusy(false);
                     }

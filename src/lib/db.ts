@@ -214,70 +214,156 @@ export async function updateProfileInDb(userId: string, profile: AppProfile): Pr
   if (error) throw error;
 }
 
+export function formatDbError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (err && typeof err === "object") {
+    const rec = err as Record<string, unknown>;
+    const msg = typeof rec.message === "string" ? rec.message : "";
+    const code = typeof rec.code === "string" ? rec.code : "";
+    if (msg && code) return `${msg} (${code})`;
+    if (msg) return msg;
+  }
+  return fallback;
+}
+
+function mapOrderRow(row: Record<string, unknown>): AppOrder {
+  const rawItems = Array.isArray(row.order_items) ? row.order_items : [];
+  const expandedItems: AppProduct[] = [];
+  for (const oi of rawItems as Array<Record<string, unknown>>) {
+    const qty = Number(oi.qty ?? 1);
+    for (let i = 0; i < qty; i++) {
+      expandedItems.push({
+        id: String(oi.product_id),
+        name: String(oi.product_name),
+        category: "",
+        price: Number(oi.unit_price),
+        stock: 0,
+        description: "",
+        specs: [],
+        eligible: Boolean(oi.installation),
+        accent: "blue",
+        image: "/products/image-unavailable.svg",
+      });
+    }
+  }
+  const checkout: CheckoutDetails = {
+    payment: String(row.payment_method),
+    delivery: (row.delivery_method === "Express" ? "Express" : "Standard") as "Standard" | "Express",
+    fee: Number(row.delivery_fee ?? 0),
+    contact: {
+      name: String(row.contact_name ?? ""),
+      email: String(row.contact_email ?? ""),
+      mobile: String(row.contact_mobile ?? ""),
+      type: String(row.customer_type ?? "Individual"),
+    },
+    address: {
+      street: String(row.street ?? ""),
+      barangay: String(row.barangay ?? ""),
+      city: String(row.city ?? ""),
+      province: String(row.province ?? ""),
+      zip: String(row.zip ?? ""),
+    },
+    installation: row.install_date
+      ? {
+          date: String(row.install_date),
+          slot: String(row.install_slot ?? ""),
+          property: String(row.install_property ?? ""),
+          notes: String(row.install_notes ?? ""),
+        }
+      : undefined,
+  };
+  return {
+    id: String(row.id),
+    date: String(row.created_at),
+    email: String(row.email),
+    items: expandedItems,
+    checkout,
+    paid: Boolean(row.paid),
+    status: String(row.status ?? "To Ship"),
+    request: String(row.request_id ?? ""),
+  };
+}
+
 export async function fetchOrdersFromDb(): Promise<AppOrder[]> {
   if (!supabase) return [];
-  const { data, error } = await supabase
+  const allRows: Record<string, unknown>[] = [];
+  const pageSize = 1000;
+  let from = 0;
+  while (true) {
+    const { data, error } = await supabase
+      .from("orders")
+      .select("*, order_items(*)")
+      .order("created_at", { ascending: false })
+      .range(from, from + pageSize - 1);
+    if (error) throw error;
+    const batch = (data ?? []) as Record<string, unknown>[];
+    allRows.push(...batch);
+    if (batch.length < pageSize) break;
+    from += pageSize;
+  }
+  return allRows.map(mapOrderRow);
+}
+
+export async function fetchOrdersPageFromDb(params: {
+  page: number;
+  pageSize: number;
+  statusFilter: "All" | OrderStatus;
+}): Promise<{ orders: AppOrder[]; total: number }> {
+  if (!supabase) return { orders: [], total: 0 };
+  const from = (params.page - 1) * params.pageSize;
+  const to = from + params.pageSize - 1;
+  let query = supabase
     .from("orders")
-    .select("*, order_items(*)")
+    .select("*, order_items(*)", { count: "exact" })
     .order("created_at", { ascending: false });
-  if (error) throw error;
-  return (data ?? []).map((row: Record<string, unknown>) => {
-    const rawItems = Array.isArray(row.order_items) ? row.order_items : [];
-    const expandedItems: AppProduct[] = [];
-    for (const oi of rawItems as Array<Record<string, unknown>>) {
-      const qty = Number(oi.qty ?? 1);
-      for (let i = 0; i < qty; i++) {
-        expandedItems.push({
-          id: String(oi.product_id),
-          name: String(oi.product_name),
-          category: "",
-          price: Number(oi.unit_price),
-          stock: 0,
-          description: "",
-          specs: [],
-          eligible: Boolean(oi.installation),
-          accent: "blue",
-          image: `/products/${String(oi.product_id)}.webp`,
-        });
-      }
+  if (params.statusFilter !== "All") {
+    if (params.statusFilter === "To Ship") {
+      query = query.in("status", ["To Ship", "Processing"]);
+    } else {
+      query = query.eq("status", params.statusFilter);
     }
-    const checkout: CheckoutDetails = {
-      payment: String(row.payment_method),
-      delivery: (row.delivery_method === "Express" ? "Express" : "Standard") as "Standard" | "Express",
-      fee: Number(row.delivery_fee ?? 0),
-      contact: {
-        name: String(row.contact_name ?? ""),
-        email: String(row.contact_email ?? ""),
-        mobile: String(row.contact_mobile ?? ""),
-        type: String(row.customer_type ?? "Individual"),
-      },
-      address: {
-        street: String(row.street ?? ""),
-        barangay: String(row.barangay ?? ""),
-        city: String(row.city ?? ""),
-        province: String(row.province ?? ""),
-        zip: String(row.zip ?? ""),
-      },
-      installation: row.install_date
-        ? {
-            date: String(row.install_date),
-            slot: String(row.install_slot ?? ""),
-            property: String(row.install_property ?? ""),
-            notes: String(row.install_notes ?? ""),
-          }
-        : undefined,
-    };
-    return {
-      id: String(row.id),
-      date: String(row.created_at),
-      email: String(row.email),
-      items: expandedItems,
-      checkout,
-      paid: Boolean(row.paid),
-      status: String(row.status ?? "Processing"),
-      request: String(row.request_id ?? ""),
-    };
-  });
+  }
+  const { data, count, error } = await query.range(from, to);
+  if (error) throw error;
+  return {
+    orders: ((data ?? []) as Record<string, unknown>[]).map(mapOrderRow),
+    total: count ?? 0,
+  };
+}
+
+export async function fetchOrderStatusCountsFromDb(): Promise<Record<"All" | OrderStatus, number>> {
+  const empty: Record<"All" | OrderStatus, number> = {
+    All: 0,
+    "To Pay": 0,
+    "To Ship": 0,
+    "To Receive": 0,
+    Completed: 0,
+    Cancelled: 0,
+  };
+  if (!supabase) return empty;
+  const countStatus = async (statuses?: string[]) => {
+    let q = supabase!.from("orders").select("id", { count: "exact", head: true });
+    if (statuses?.length) q = q.in("status", statuses);
+    const { count, error } = await q;
+    if (error) throw error;
+    return count ?? 0;
+  };
+  const [all, toPay, toShip, toReceive, completed, cancelled] = await Promise.all([
+    countStatus(),
+    countStatus(["To Pay"]),
+    countStatus(["To Ship", "Processing"]),
+    countStatus(["To Receive"]),
+    countStatus(["Completed"]),
+    countStatus(["Cancelled"]),
+  ]);
+  return {
+    All: all,
+    "To Pay": toPay,
+    "To Ship": toShip,
+    "To Receive": toReceive,
+    Completed: completed,
+    Cancelled: cancelled,
+  };
 }
 
 export async function placeOrderInDb(
