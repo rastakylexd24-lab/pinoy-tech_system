@@ -5,6 +5,9 @@ import { additions } from "./catalog";
 import { NEGROS_OCCIDENTAL_BARANGAYS, NEGROS_OCCIDENTAL_CITIES, NEGROS_OCCIDENTAL_PROVINCE } from "./negrosOccidental";
 import { isSupabaseConfigured, supabase } from "./lib/supabase";
 import {
+  adminUpdateOrderStatusInDb,
+  cancelOrderInDb,
+  confirmOrderReceivedInDb,
   createServiceRequestInDb,
   deleteProductInDb,
   deleteServiceRequestInDb,
@@ -27,6 +30,7 @@ import {
   upsertProductInDb,
   upsertSupplierInDb,
   type AdminProfileRecord,
+  type OrderStatus,
   type ServiceRequestRecord,
   type StoreSettingsRecord,
   type SupplierRecord,
@@ -140,11 +144,30 @@ const SEED: Product[] = [
 
 const CATEGORIES = ["Smart Cameras", "Smart Plugs", "Smart Lighting", "Sensors & Hubs", "Bundles"];
 type Order = { id: string; date: string; email: string; items: Product[]; checkout?: CheckoutDetails; paid?: boolean; status?: string; request?: string };
+const ORDER_STATUSES: OrderStatus[] = ["To Pay", "To Ship", "To Receive", "Completed", "Cancelled"];
+const normalizeOrderStatus = (status?: string): OrderStatus => {
+  if (status === "To Pay" || status === "To Ship" || status === "To Receive" || status === "Completed" || status === "Cancelled") return status;
+  return "To Ship";
+};
+const orderStatusPillClass = (status: OrderStatus) =>
+  status === "Completed"
+    ? "!bg-emerald-50 !text-emerald-700"
+    : status === "Cancelled"
+      ? "!bg-rose-50 !text-rose-700"
+      : status === "To Receive"
+        ? "!bg-blue-50 !text-blue-700"
+        : status === "To Ship"
+          ? "!bg-indigo-50 !text-indigo-700"
+          : "!bg-amber-50 !text-amber-700";
+
 const Catalog = createContext({
   products: SEED,
   orders: [] as Order[],
   serviceRequests: [] as ServiceRequestRecord[],
   markPaid: async (_id: string): Promise<void> => {},
+  cancelOrder: async (_id: string): Promise<void> => {},
+  confirmOrderReceived: async (_id: string): Promise<void> => {},
+  adminUpdateOrderStatus: async (_id: string, _status: OrderStatus): Promise<void> => {},
   upsertProduct: async (_p: Product): Promise<void> => {},
   deleteProduct: async (_id: string): Promise<void> => {},
   createServiceRequest: async (_orderId: string | null, _subject: string, _details: string): Promise<void> => {},
@@ -945,8 +968,147 @@ function StaffPanel() {
   );
 }
 
+function AdminOrdersPanel({
+  orders,
+  markPaid,
+  adminUpdateOrderStatus,
+}: {
+  orders: Order[];
+  markPaid: (id: string) => Promise<void>;
+  adminUpdateOrderStatus: (id: string, status: OrderStatus) => Promise<void>;
+}) {
+  const [statusFilter, setStatusFilter] = useState<"All" | OrderStatus>("All");
+  const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ tone: "success" | "error"; text: string } | null>(null);
+
+  const filtered = orders.filter(o => statusFilter === "All" || normalizeOrderStatus(o.status) === statusFilter);
+  const summarizeItems = (items: Product[]) => {
+    const grouped = new Map<string, { product: Product; qty: number }>();
+    for (const p of items) {
+      const existing = grouped.get(p.id);
+      if (existing) existing.qty += 1;
+      else grouped.set(p.id, { product: p, qty: 1 });
+    }
+    return Array.from(grouped.values());
+  };
+
+  return (
+    <section className="panel account-panel">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2>Storefront orders</h2>
+          <p className="text-sm text-slate-500">Review customer orders and update fulfillment status.</p>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {(["All", ...ORDER_STATUSES] as const).map(tab => {
+            const count = tab === "All" ? orders.length : orders.filter(o => normalizeOrderStatus(o.status) === tab).length;
+            return (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => setStatusFilter(tab)}
+                className={`min-h-9 rounded-full border px-3 text-xs font-bold transition ${
+                  statusFilter === tab
+                    ? "border-blue-700 bg-blue-700 text-white"
+                    : "border-slate-300 bg-white text-slate-700 hover:border-slate-400"
+                }`}
+              >
+                {tab} ({count})
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      {notice && <Alert tone={notice.tone}>{notice.text}</Alert>}
+      {filtered.length ? (
+        filtered.map(order => {
+          const currentStatus = normalizeOrderStatus(order.status);
+          const total = order.items.reduce((sum, p) => sum + p.price, 0) + (order.checkout?.fee ?? 0);
+          return (
+            <article className="order-row" key={order.id}>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <strong>{order.id}</strong>
+                  <span className={`status-pill ${orderStatusPillClass(currentStatus)}`}>{currentStatus}</span>
+                </div>
+                <small>
+                  {new Date(order.date).toLocaleDateString("en-PH")} · {order.checkout?.contact.name || order.email} ·{" "}
+                  {order.checkout?.contact.mobile || "No phone"}
+                </small>
+                {order.checkout?.address && (
+                  <small>
+                    {order.checkout.address.street}, {order.checkout.address.barangay}, {order.checkout.address.city}
+                  </small>
+                )}
+                {summarizeItems(order.items).map(({ product, qty }) => (
+                  <span key={product.id}>
+                    {qty}× {product.name} · {money(product.price * qty)}
+                  </span>
+                ))}
+              </div>
+              <strong>{money(total)}</strong>
+              <div className="grid gap-2">
+                <label className="text-xs font-semibold text-slate-600">
+                  Order status
+                  <select
+                    aria-label={`Order status for ${order.id}`}
+                    disabled={updatingId === order.id || currentStatus === "Cancelled"}
+                    className="mt-1 block min-h-10 w-full rounded-lg border border-slate-300 bg-white px-2 text-sm font-semibold text-slate-900 disabled:bg-slate-100"
+                    value={currentStatus}
+                    onChange={async e => {
+                      const next = e.target.value as OrderStatus;
+                      if (next === "Cancelled" && !window.confirm(`Cancel order ${order.id} and restore item stock?`)) return;
+                      setUpdatingId(order.id);
+                      setNotice(null);
+                      try {
+                        await adminUpdateOrderStatus(order.id, next);
+                        setNotice({ tone: "success", text: `Updated ${order.id} to ${next}.` });
+                      } catch (err) {
+                        setNotice({ tone: "error", text: err instanceof Error ? err.message : "Could not update order status." });
+                      } finally {
+                        setUpdatingId(null);
+                      }
+                    }}
+                  >
+                    {ORDER_STATUSES.map(st => (
+                      <option key={st} value={st}>{st}</option>
+                    ))}
+                  </select>
+                </label>
+                <span className="status-pill">{paymentStatus(order)}</span>
+                {order.checkout && (
+                  <>
+                    <small>{paymentLabel(order.checkout.payment)}</small>
+                    {isPaymentMethod(order.checkout.payment) && !order.paid && currentStatus !== "Cancelled" && (
+                      <Button
+                        variant="outline"
+                        onClick={async () => {
+                          try {
+                            await markPaid(order.id);
+                            setNotice({ tone: "success", text: `Payment recorded for ${order.id}.` });
+                          } catch {
+                            setNotice({ tone: "error", text: "Could not save payment status. Try again." });
+                          }
+                        }}
+                      >
+                        Record payment
+                      </Button>
+                    )}
+                  </>
+                )}
+              </div>
+            </article>
+          );
+        })
+      ) : (
+        <p>No orders match this status.</p>
+      )}
+    </section>
+  );
+}
+
 function AdminModule({ name }: { name: string }) {
-  const { products: PRODUCTS, orders, serviceRequests, markPaid, upsertProduct, deleteProduct, updateServiceRequestStatus, deleteServiceRequest } = useContext(Catalog);
+  const { products: PRODUCTS, orders, serviceRequests, markPaid, adminUpdateOrderStatus, upsertProduct, deleteProduct, updateServiceRequestStatus, deleteServiceRequest } = useContext(Catalog);
   const [inventoryFilter, setInventoryFilter] = useState("all");
   const [notice, setNotice] = useState<{ tone: "success" | "error"; text: string } | null>(null);
   const [editing, setEditing] = useState<Product | null>(null);
@@ -1013,7 +1175,7 @@ function AdminModule({ name }: { name: string }) {
     }
   };
 
-  if (name === "Orders") return <section className="panel account-panel"><h2>Storefront orders</h2>{notice && <Alert tone={notice.tone}>{notice.text}</Alert>}{orders.length ? orders.map(order => <article className="order-row" key={order.id}><div><strong>{order.id}</strong><small>{new Date(order.date).toLocaleDateString("en-PH")} · {order.items.length} items</small>{order.items.map((p,i)=><span key={i}>{p.name} · {sku(p)}</span>)}</div><strong>{money(order.items.reduce((sum,p)=>sum+p.price,0)+(order.checkout?.fee ?? 0))}</strong><div className="grid gap-2"><span className="status-pill">{paymentStatus(order)}</span>{order.checkout && <><small>{paymentLabel(order.checkout.payment)}</small>{isPaymentMethod(order.checkout.payment) && !order.paid && <Button variant="outline" onClick={async()=>{try {await markPaid(order.id);setNotice({tone:"success",text:`Payment recorded for ${order.id}.`});} catch {setNotice({tone:"error",text:"Could not save payment status. Try again."});}}}>Record payment</Button>}</>}</div></article>) : <p>No orders have been placed yet.</p>}</section>;
+  if (name === "Orders") return <AdminOrdersPanel orders={orders} markPaid={markPaid} adminUpdateOrderStatus={adminUpdateOrderStatus} />;
   if (name === "Installations") return <InstallationRequests orders={orders}/>;
   if (name === "Warranty & Service") return <section className="panel account-panel"><h2>Service requests</h2>{notice && <Alert tone={notice.tone}>{notice.text}</Alert>}{serviceRequests.length ? serviceRequests.map(req => <article className="order-row" key={req.id}><div><span>{req.order_id ?? "General inquiry"}</span><strong>{req.subject}</strong><small>{req.details}</small><small>{new Date(req.created_at).toLocaleDateString("en-PH")}</small></div><div className="flex flex-wrap items-center gap-2"><select aria-label={`Status for ${req.subject}`} className="min-h-10 rounded-lg border border-slate-300 bg-white px-2 text-sm" value={req.status} onChange={async e => { try { await updateServiceRequestStatus(req.id, e.target.value as ServiceRequestRecord["status"]); setNotice({tone:"success",text:"Service request updated."}); } catch { setNotice({tone:"error",text:"Could not update status."}); } }}><option value="Open">Open</option><option value="In Progress">In Progress</option><option value="Resolved">Resolved</option></select><button type="button" onClick={async () => { if (!window.confirm(`Delete service request "${req.subject}"?`)) return; try { await deleteServiceRequest(req.id); setNotice({tone:"success",text:"Service request deleted."}); } catch { setNotice({tone:"error",text:"Could not delete service request."}); } }} className="min-h-10 rounded-lg px-3 text-sm font-semibold text-rose-600 hover:bg-rose-50">Delete</button></div></article>) : <p>No service requests yet.</p>}</section>;
   if (name === "Suppliers") return <SuppliersPanel />;
@@ -1074,7 +1236,7 @@ function Settings({ saved, setSaved }: { saved: boolean; setSaved: (v: boolean) 
 
 function StoreHeader({ go, cartCount, authed, profile, signOut }: { go: (p: string) => void; cartCount: number; authed: boolean; profile: Profile; signOut: () => void }) {
   const [open, setOpen] = useState(false);
-  return <><header className="store-header"><Logo/><nav><button onClick={() => go("/storefront")}>Home</button>{CATEGORIES.map(c => <button key={c} onClick={() => go(`/storefront?category=${encodeURIComponent(c)}`)}>{c}</button>)}</nav><div className="store-actions"><button aria-label="Search" onClick={() => go("/storefront?search=true")}><Icon name="search"/></button><button className="cart-button" onClick={() => go("/cart")}><Icon name="cart"/>{cartCount > 0 && <span>{cartCount}</span>}</button>{authed ? <div className="user-menu"><button onClick={() => setOpen(!open)}><span className="avatar small">{profile.name.split(" ").map(x => x[0]).slice(0,2).join("") || "PT"}</span><span>My Account</span></button>{open && <div className="dropdown"><button onClick={() => go("/account")}>My Account</button><button onClick={() => go("/account?tab=orders")}>My Orders</button><button onClick={() => go("/account?tab=installations")}>Installation Appointments</button><button onClick={() => go("/account?tab=warranty")}>Warranty Records</button><button onClick={() => go("/account?tab=service")}>Service Requests</button><button onClick={signOut}>Sign Out</button></div>}</div> : <Button variant="dark" onClick={() => go("/customer/login")}>Sign In</Button>}</div></header><div className="mobile-store-nav">{["Home","Cameras","Plugs","Lighting","Sensors","Bundles"].map((x,i) => <button key={x} onClick={() => i === 0 ? go("/storefront") : go(`/storefront?category=${encodeURIComponent(CATEGORIES[i - 1])}`)}>{x}</button>)}</div></>;
+  return <><header className="store-header"><Logo/><nav><button onClick={() => go("/storefront")}>Home</button>{CATEGORIES.map(c => <button key={c} onClick={() => go(`/storefront?category=${encodeURIComponent(c)}`)}>{c}</button>)}</nav><div className="store-actions"><button aria-label="Search" onClick={() => go("/storefront?search=true")}><Icon name="search"/></button><button className="cart-button" onClick={() => go("/cart")}><Icon name="cart"/>{cartCount > 0 && <span>{cartCount}</span>}</button>{authed ? <div className="user-menu"><button onClick={() => setOpen(!open)}><span className="avatar small">{profile.name.split(" ").map(x => x[0]).slice(0,2).join("") || "PT"}</span><span>My Account</span></button>{open && <div className="dropdown"><button onClick={() => go("/account")}>My Account</button><button onClick={() => go("/orders")}>My Orders</button><button onClick={() => go("/account?tab=installations")}>Installation Appointments</button><button onClick={() => go("/account?tab=warranty")}>Warranty Records</button><button onClick={() => go("/account?tab=service")}>Service Requests</button><button onClick={signOut}>Sign Out</button></div>}</div> : <Button variant="dark" onClick={() => go("/customer/login")}>Sign In</Button>}</div></header><div className="mobile-store-nav">{["Home","Cameras","Plugs","Lighting","Sensors","Bundles"].map((x,i) => <button key={x} onClick={() => i === 0 ? go("/storefront") : go(`/storefront?category=${encodeURIComponent(CATEGORIES[i - 1])}`)}>{x}</button>)}</div></>;
 }
 
 function Stock({ stock, product }: { stock?: number; product?: Product }) {
@@ -1153,7 +1315,6 @@ function PurchaseActions({ product, add, configurable = false }: { product:Produ
     setAdded(false);
     if (!configurable && hasOptions) {
       setSelectedOption("");
-      setQty("1");
       setError("");
       setPickerMode(mode);
       return;
@@ -1181,7 +1342,7 @@ function PurchaseActions({ product, add, configurable = false }: { product:Produ
   };
 
   return <div className="grid min-w-0 gap-2">
-    {configurable && <div className="grid gap-3 text-sm text-slate-800">
+    {configurable ? <div className="grid gap-3 text-sm text-slate-800">
       {hasOptions && <fieldset className="grid gap-1.5">
         <legend className="font-semibold text-slate-800">Option</legend>
         <div className="flex flex-wrap gap-2">
@@ -1200,11 +1361,20 @@ function PurchaseActions({ product, add, configurable = false }: { product:Produ
         <span className="font-semibold">Quantity</span>
         <div className="inline-flex items-center overflow-hidden rounded-lg border border-slate-400 bg-white">
           <button type="button" aria-label="Decrease quantity" disabled={!product.stock || Number(qty) <= 1} onClick={()=>stepQty(-1)} className="grid min-h-11 w-10 place-items-center text-base font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-40">−</button>
-          <input type="number" min={1} max={product.stock || 1} step={1} inputMode="numeric" aria-label="Quantity" value={qty} disabled={!product.stock} onChange={event=>{setQty(event.target.value);setError("");}} className="min-h-11 w-14 border-x border-slate-300 text-center font-semibold focus-visible:outline-2 focus-visible:outline-blue-700"/>
+          <input type="number" min={1} max={product.stock || 1} step={1} inputMode="numeric" aria-label="Quantity" value={qty} disabled={!product.stock} onChange={event=>{setQty(event.target.value);setError("");}} onBlur={()=>{const n=Math.max(1,Math.min(product.stock||1,Math.floor(Number(qty)||1)));setQty(String(n));}} className="min-h-11 w-14 border-x border-slate-300 text-center font-semibold focus-visible:outline-2 focus-visible:outline-blue-700"/>
           <button type="button" aria-label="Increase quantity" disabled={!product.stock || Number(qty) >= product.stock} onClick={()=>stepQty(1)} className="grid min-h-11 w-10 place-items-center text-base font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-40">+</button>
         </div>
       </div>
-    </div>}
+    </div> : product.stock > 0 && (
+      <div className="flex items-center justify-between gap-2 text-sm text-slate-800">
+        <span className="font-semibold text-slate-600">Qty</span>
+        <div className="inline-flex items-center overflow-hidden rounded-lg border border-slate-300 bg-white">
+          <button type="button" aria-label={`Decrease quantity of ${product.name}`} disabled={Number(qty) <= 1} onClick={()=>stepQty(-1)} className="grid min-h-10 w-9 place-items-center text-base font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-40">−</button>
+          <input type="number" min={1} max={product.stock} step={1} inputMode="numeric" aria-label={`Quantity for ${product.name}`} value={qty} onChange={event=>{setQty(event.target.value);setError("");}} onBlur={()=>{const n=Math.max(1,Math.min(product.stock,Math.floor(Number(qty)||1)));setQty(String(n));}} className="min-h-10 w-12 border-x border-slate-200 text-center text-sm font-semibold focus-visible:outline-2 focus-visible:outline-blue-700"/>
+          <button type="button" aria-label={`Increase quantity of ${product.name}`} disabled={Number(qty) >= product.stock} onClick={()=>stepQty(1)} className="grid min-h-10 w-9 place-items-center text-base font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-40">+</button>
+        </div>
+      </div>
+    )}
     <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,8rem),1fr))] gap-2">
       <Button variant="outline" className="min-w-0" disabled={!product.stock} onClick={()=>handleClick("cart")}>Add to Cart</Button>
       <Button className="min-w-0" disabled={!product.stock} onClick={()=>handleClick("checkout")}>Buy Now</Button>
@@ -1533,15 +1703,355 @@ function OrderConfirmation({ go, order }: { go:(p:string)=>void; order:Order }) 
     <dl className="my-6 grid gap-4 rounded-2xl bg-blue-50 p-4 text-sm text-blue-950 sm:grid-cols-2 sm:p-5"><div><dt>Order number</dt><dd className="mt-1 break-words font-bold">{order.id}</dd></div><div><dt>Estimated arrival</dt><dd className="mt-1 font-bold">{arrival(order.date,method)}</dd></div><div><dt>Payment method</dt><dd className="mt-1 font-bold">{paymentLabel(order.checkout?.payment)} · {paymentStatus(order)}</dd></div><div><dt>Status</dt><dd className="mt-1 font-bold">Order placed</dd></div>{order.checkout?.installation && <div className="sm:col-span-2"><dt>Requested installation · Pending confirmation</dt><dd className="mt-1 font-bold">{order.checkout.installation.date} · {order.checkout.installation.slot}</dd></div>}</dl>
     <ul className="divide-y divide-slate-200">{order.items.map((product,i)=><li key={i} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 py-3 text-sm"><ProductThumb product={product}/><span>{product.name}</span><strong>{money(product.price)}</strong></li>)}</ul>
     <div className="mt-3 flex justify-between gap-2 border-t border-slate-200 pt-4 text-sm"><span>Delivery fee</span><strong>{order.checkout?.fee ? money(order.checkout.fee) : "Free"}</strong></div><div className="mt-3 flex justify-between gap-2 text-lg font-bold"><span>Total</span><strong>{money(total)}</strong></div>
-    <div className="mt-6 grid gap-3 sm:grid-cols-2"><Button onClick={()=>go(`/track/${order.id}`)}>Track Order</Button><Button variant="outline" onClick={()=>go("/account?tab=orders")}>View My Orders</Button></div>
+    <div className="mt-6 grid gap-3 sm:grid-cols-2"><Button onClick={()=>go(`/orders/${order.id}`)}>Track Order</Button><Button variant="outline" onClick={()=>go("/orders")}>View My Orders</Button></div>
   </section></div></main>;
 }
 
-function Tracking({ go, order }: { go:(p:string)=>void; order:Order }) {
-  const orderItems = order.items;
-  const formatDate = (days: number) => new Date(Date.parse(order.date) + days * 86400000).toLocaleDateString("en-PH", {month:"short",day:"numeric",year:"numeric"});
-  const steps=["Order Placed","Processing","Shipped","Delivered"];
-  return <main className="store-page"><header className="simple-header"><Logo/><Button variant="outline" onClick={()=>go("/account?tab=orders")}>My Orders</Button></header><section className="standard-page tracking"><button className="back-link" onClick={()=>go("/account?tab=orders")}><Icon name="back"/> Back to orders</button><div className="page-heading"><div className="eyebrow">ORDER {order.id}</div><h1>Your order is processing</h1><p>Estimated delivery: {arrival(order.date,order.checkout?.delivery ?? "Standard")}</p></div><div className="tracking-steps">{steps.map((s,i)=><div className={i<2?"done":""} key={s}><span>{i<2?<Icon name="check"/>:i+1}</span><strong>{s}</strong><small>{i===0?formatDate(0):i===1?"In progress":"Pending"}</small></div>)}</div><section className="panel tracking-panel"><h2>Items in this order</h2><div className="tracking-products">{orderItems.map((product,i) => <div key={i}><ProductThumb product={product}/><span>{product.name}</span></div>)}</div><p>Your PinoyTech order is being prepared. We’ll notify you when it has shipped.</p></section></section></main>;
+function groupOrderItems(items: Product[]) {
+  const grouped = new Map<string, { product: Product; qty: number }>();
+  for (const product of items) {
+    const existing = grouped.get(product.id);
+    if (existing) existing.qty += 1;
+    else grouped.set(product.id, { product, qty: 1 });
+  }
+  return Array.from(grouped.values());
+}
+
+function OrdersPage({
+  go,
+  orders,
+  cartCount,
+  authed,
+  profile,
+  signOut,
+}: {
+  go: (p: string) => void;
+  orders: Order[];
+  cartCount: number;
+  authed: boolean;
+  profile: Profile;
+  signOut: () => void;
+}) {
+  const { cancelOrder, confirmOrderReceived } = useContext(Catalog);
+  const [tab, setTab] = useState<"All" | OrderStatus>("All");
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ tone: "success" | "error"; text: string } | null>(null);
+
+  if (!authed) {
+    return (
+      <main className="store-page">
+        <StoreHeader go={go} cartCount={cartCount} authed={false} profile={profile} signOut={signOut} />
+        <section className="auth-gate">
+          <div className="empty-icon"><Icon name="user" size={30} /></div>
+          <h1>Sign in to view your orders</h1>
+          <p>Sign in or create a customer account to track deliveries and manage your orders.</p>
+          <div>
+            <Button onClick={() => go("/customer/login")}>Sign In</Button>
+            <Button variant="outline" onClick={() => go("/customer/register")}>Create Account</Button>
+          </div>
+          <button className="text-link" onClick={() => go("/storefront")}>Continue Browsing</button>
+        </section>
+      </main>
+    );
+  }
+
+  const filtered = orders.filter(o => tab === "All" || normalizeOrderStatus(o.status) === tab);
+
+  return (
+    <main className="store-page bg-slate-50">
+      <StoreHeader go={go} cartCount={cartCount} authed={authed} profile={profile} signOut={signOut} />
+      <section className="mx-auto max-w-5xl px-4 py-8 sm:px-8">
+        <button className="back-link mb-4" onClick={() => go("/storefront")}><Icon name="back" size={17} /> Back to Store</button>
+        <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <div className="eyebrow">MY PURCHASES</div>
+            <h1 className="mt-1 text-3xl font-bold tracking-tight text-slate-950">My Orders</h1>
+          </div>
+          <Button variant="outline" onClick={() => go("/account")}>Account Settings</Button>
+        </div>
+
+        <div className="mb-5 flex gap-2 overflow-x-auto pb-1" role="tablist" aria-label="Order status tabs">
+          {(["All", ...ORDER_STATUSES] as const).map(t => {
+            const count = t === "All" ? orders.length : orders.filter(o => normalizeOrderStatus(o.status) === t).length;
+            return (
+              <button
+                key={t}
+                type="button"
+                role="tab"
+                aria-selected={tab === t}
+                onClick={() => setTab(t)}
+                className={`min-h-10 shrink-0 rounded-full border px-4 text-sm font-bold transition ${
+                  tab === t
+                    ? "border-blue-700 bg-blue-700 text-white"
+                    : "border-slate-300 bg-white text-slate-700 hover:border-slate-400"
+                }`}
+              >
+                {t} ({count})
+              </button>
+            );
+          })}
+        </div>
+
+        {notice && <div className="mb-4"><Alert tone={notice.tone}>{notice.text}</Alert></div>}
+
+        {filtered.length ? (
+          <div className="grid gap-4">
+            {filtered.map(order => {
+              const status = normalizeOrderStatus(order.status);
+              const grouped = groupOrderItems(order.items);
+              const total = order.items.reduce((sum, p) => sum + p.price, 0) + (order.checkout?.fee ?? 0);
+              const canCancel = status === "To Pay" || status === "To Ship";
+              const canReceive = status === "To Receive";
+              return (
+                <article key={order.id} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                    <div className="flex flex-wrap items-center gap-2 text-sm">
+                      <strong className="text-slate-950">{order.id}</strong>
+                      <span className="text-slate-500">· {new Date(order.date).toLocaleDateString("en-PH")}</span>
+                    </div>
+                    <span className={`status-pill ${orderStatusPillClass(status)}`}>{status}</span>
+                  </div>
+
+                  <ul className="divide-y divide-slate-100">
+                    {grouped.map(({ product, qty }) => (
+                      <li key={product.id} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 py-3 text-sm">
+                        <ProductThumb product={product} />
+                        <div className="min-w-0">
+                          <strong className="block truncate text-slate-900">{product.name}</strong>
+                          <span className="text-xs text-slate-500">Qty {qty} × {money(product.price)}</span>
+                        </div>
+                        <strong className="text-slate-900">{money(product.price * qty)}</strong>
+                      </li>
+                    ))}
+                  </ul>
+
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
+                    <div className="text-sm">
+                      <span className="text-slate-600">Order Total: </span>
+                      <strong className="text-lg font-extrabold text-blue-800">{money(total)}</strong>
+                      <span className="ml-2 text-xs text-slate-500">({paymentLabel(order.checkout?.payment)})</span>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {canCancel && (
+                        <Button
+                          variant="outline"
+                          disabled={busyId === order.id}
+                          onClick={async () => {
+                            if (!window.confirm(`Cancel order ${order.id}? Item stock will be restored.`)) return;
+                            setBusyId(order.id);
+                            setNotice(null);
+                            try {
+                              await cancelOrder(order.id);
+                              setNotice({ tone: "success", text: `Order ${order.id} cancelled and stock restored.` });
+                            } catch (err) {
+                              setNotice({ tone: "error", text: err instanceof Error ? err.message : "Could not cancel order." });
+                            } finally {
+                              setBusyId(null);
+                            }
+                          }}
+                        >
+                          {busyId === order.id ? "Cancelling…" : "Cancel Order"}
+                        </Button>
+                      )}
+                      {canReceive && (
+                        <Button
+                          disabled={busyId === order.id}
+                          onClick={async () => {
+                            setBusyId(order.id);
+                            setNotice(null);
+                            try {
+                              await confirmOrderReceived(order.id);
+                              setNotice({ tone: "success", text: `Order ${order.id} marked as completed.` });
+                            } catch (err) {
+                              setNotice({ tone: "error", text: err instanceof Error ? err.message : "Could not confirm order." });
+                            } finally {
+                              setBusyId(null);
+                            }
+                          }}
+                        >
+                          {busyId === order.id ? "Updating…" : "Order Received"}
+                        </Button>
+                      )}
+                      <Button variant="outline" onClick={() => go(`/orders/${order.id}`)}>View Details</Button>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="empty-state large bg-white">
+            <Icon name="box" size={34} />
+            <h2>No {tab === "All" ? "" : `${tab} `}orders yet</h2>
+            <p>Orders matching this status will appear here.</p>
+            <Button onClick={() => go("/storefront")}>Browse products</Button>
+          </div>
+        )}
+      </section>
+    </main>
+  );
+}
+
+function Tracking({
+  go,
+  order,
+  cartCount,
+  authed,
+  profile,
+  signOut,
+}: {
+  go: (p: string) => void;
+  order: Order;
+  cartCount?: number;
+  authed?: boolean;
+  profile?: Profile;
+  signOut?: () => void;
+}) {
+  const { cancelOrder, confirmOrderReceived } = useContext(Catalog);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<{ tone: "success" | "error"; text: string } | null>(null);
+  const status = normalizeOrderStatus(order.status);
+  const grouped = groupOrderItems(order.items);
+  const total = order.items.reduce((sum, p) => sum + p.price, 0) + (order.checkout?.fee ?? 0);
+  const formatDate = (days: number) => new Date(Date.parse(order.date) + days * 86400000).toLocaleDateString("en-PH", { month: "short", day: "numeric", year: "numeric" });
+  const steps: Array<{ label: string; desc: string }> = [
+    { label: "Order Placed", desc: formatDate(0) },
+    { label: "To Ship", desc: "Preparing order" },
+    { label: "To Receive", desc: "Out for delivery" },
+    { label: "Completed", desc: "Order received" },
+  ];
+  const stepIndex = status === "To Pay" ? 0 : status === "To Ship" ? 1 : status === "To Receive" ? 2 : status === "Completed" ? 3 : -1;
+  const canCancel = status === "To Pay" || status === "To Ship";
+  const canReceive = status === "To Receive";
+
+  return (
+    <main className="store-page bg-slate-50">
+      {profile && signOut ? (
+        <StoreHeader go={go} cartCount={cartCount ?? 0} authed={Boolean(authed)} profile={profile} signOut={signOut} />
+      ) : (
+        <header className="simple-header"><Logo /><Button variant="outline" onClick={() => go("/orders")}>My Orders</Button></header>
+      )}
+      <section className="standard-page tracking">
+        <button className="back-link" onClick={() => go("/orders")}><Icon name="back" /> Back to orders</button>
+        <div className="page-heading">
+          <div className="eyebrow">ORDER {order.id}</div>
+          <div className="flex flex-wrap items-center gap-3">
+            <h1>{status === "Cancelled" ? "Order cancelled" : status === "Completed" ? "Order completed" : `Status: ${status}`}</h1>
+            <span className={`status-pill ${orderStatusPillClass(status)}`}>{status}</span>
+          </div>
+          <p>{status === "Cancelled" ? "Stock for these items has been restored." : `Estimated delivery: ${arrival(order.date, order.checkout?.delivery ?? "Standard")}`}</p>
+        </div>
+
+        {notice && <div className="mb-4"><Alert tone={notice.tone}>{notice.text}</Alert></div>}
+
+        {status === "Cancelled" ? (
+          <div className="mb-6 rounded-2xl border border-rose-200 bg-rose-50 p-5 text-sm text-rose-900">
+            <strong>This order was cancelled.</strong> All items in this order were returned to inventory.
+          </div>
+        ) : (
+          <div className="tracking-steps">
+            {steps.map((s, i) => (
+              <div className={i <= stepIndex ? "done" : ""} key={s.label}>
+                <span>{i <= stepIndex ? <Icon name="check" /> : i + 1}</span>
+                <strong>{s.label}</strong>
+                <small>{i <= stepIndex ? s.desc : "Pending"}</small>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <section className="panel grid gap-5">
+          <div className="grid gap-4 border-b border-slate-200 pb-4 text-sm sm:grid-cols-2">
+            <div>
+              <strong className="block text-slate-900">Delivery Address</strong>
+              <p className="mt-1 text-slate-600">{order.checkout?.contact.name} · {order.checkout?.contact.mobile}</p>
+              {order.checkout?.address && (
+                <p className="text-slate-600">
+                  {order.checkout.address.street}, {order.checkout.address.barangay}, {order.checkout.address.city}, {order.checkout.address.province} {order.checkout.address.zip}
+                </p>
+              )}
+            </div>
+            <div>
+              <strong className="block text-slate-900">Payment</strong>
+              <p className="mt-1 text-slate-600">{paymentLabel(order.checkout?.payment)} · {paymentStatus(order)}</p>
+              {order.checkout?.installation && (
+                <p className="mt-1 text-blue-800">Installation: {order.checkout.installation.date} · {order.checkout.installation.slot}</p>
+              )}
+            </div>
+          </div>
+
+          <div>
+            <h2 className="mb-2 text-lg font-bold text-slate-950">Items in this order</h2>
+            <ul className="divide-y divide-slate-200">
+              {grouped.map(({ product, qty }) => (
+                <li key={product.id} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 py-3 text-sm">
+                  <ProductThumb product={product} />
+                  <div>
+                    <strong className="block text-slate-900">{product.name}</strong>
+                    <small className="text-slate-500">Qty {qty} × {money(product.price)}</small>
+                  </div>
+                  <strong>{money(product.price * qty)}</strong>
+                </li>
+              ))}
+            </ul>
+            <div className="mt-3 flex justify-between border-t border-slate-200 pt-3 text-sm">
+              <span>Delivery fee</span>
+              <strong>{order.checkout?.fee ? money(order.checkout.fee) : "Free"}</strong>
+            </div>
+            <div className="mt-2 flex justify-between text-lg font-bold text-slate-950">
+              <span>Total</span>
+              <strong className="text-blue-800">{money(total)}</strong>
+            </div>
+          </div>
+
+          {(canCancel || canReceive) && (
+            <div className="flex flex-wrap justify-end gap-3 border-t border-slate-200 pt-4">
+              {canCancel && (
+                <Button
+                  variant="outline"
+                  disabled={busy}
+                  onClick={async () => {
+                    if (!window.confirm(`Cancel order ${order.id}? Item stock will be restored.`)) return;
+                    setBusy(true);
+                    setNotice(null);
+                    try {
+                      await cancelOrder(order.id);
+                      setNotice({ tone: "success", text: "Order cancelled and stock restored." });
+                    } catch (err) {
+                      setNotice({ tone: "error", text: err instanceof Error ? err.message : "Could not cancel order." });
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  {busy ? "Cancelling…" : "Cancel Order"}
+                </Button>
+              )}
+              {canReceive && (
+                <Button
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    setNotice(null);
+                    try {
+                      await confirmOrderReceived(order.id);
+                      setNotice({ tone: "success", text: "Order marked as completed. Thank you!" });
+                    } catch (err) {
+                      setNotice({ tone: "error", text: err instanceof Error ? err.message : "Could not confirm order." });
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  {busy ? "Updating…" : "Order Received"}
+                </Button>
+              )}
+            </div>
+          )}
+        </section>
+      </section>
+    </main>
+  );
 }
 
 function InstallationRequests({orders}:{orders:Order[]}) {
@@ -1586,7 +2096,7 @@ function Account({ route, go, profile, setProfile, signOut, orders, flash, clear
   };
   const content=()=>{
     if(tab==="account") return <section className="panel account-panel"><h2>Profile & saved address</h2><p>These details are used to make checkout faster.</p>{saved&&<Alert>Your profile has been updated.</Alert>}{profileErr&&<Alert tone="error">{profileErr}</Alert>}<div className="form-grid"><Field label="Full name" value={draft.name} onChange={e=>setDraft({...draft,name:e.target.value})}/><Field label="Email address" value={draft.email} readOnly/><Field label="Mobile number" value={draft.mobile} onChange={e=>setDraft({...draft,mobile:e.target.value})}/><label className="field"><span>Property type</span><select value={draft.property} onChange={e=>setDraft({...draft,property:e.target.value})}><option value="">Select</option><option>Homeowner</option><option>Condo Resident</option><option>Small Business</option></select></label></div><Field label="Saved delivery address" value={draft.address} onChange={e=>setDraft({...draft,address:e.target.value})}/><Button disabled={savingProfile} onClick={saveProfile}>{savingProfile ? "Saving…" : "Save Changes"}</Button></section>;
-    if(tab==="orders") return <section className="panel account-panel"><h2>My Orders</h2>{orders.length ? orders.map(order => <article key={order.id} className="order-row"><div><span>{order.id}</span><strong>PinoyTech smart-home order</strong><small>{new Date(order.date).toLocaleDateString("en-PH")} • {order.items.length} {order.items.length === 1 ? "item" : "items"}</small></div><div><span className="status-pill">{order.status ?? "Processing"}</span><small>{paymentStatus(order)} · {money(order.items.reduce((sum,p)=>sum+p.price,0)+(order.checkout?.fee ?? 0))}</small></div><Button variant="outline" onClick={()=>go(`/track/${order.id}`)}>Track Order</Button></article>):<Empty title="You have no orders yet." text="When you place an order, it will appear here." action={()=>go("/storefront")} actionLabel="Start shopping"/>}</section>;
+    if(tab==="orders") return <section className="panel account-panel"><h2>My Orders</h2>{orders.length ? orders.map(order => <article key={order.id} className="order-row"><div><span>{order.id}</span><strong>PinoyTech smart-home order</strong><small>{new Date(order.date).toLocaleDateString("en-PH")} • {order.items.length} {order.items.length === 1 ? "item" : "items"}</small></div><div><span className={`status-pill ${orderStatusPillClass(normalizeOrderStatus(order.status))}`}>{normalizeOrderStatus(order.status)}</span><small>{paymentStatus(order)} · {money(order.items.reduce((sum,p)=>sum+p.price,0)+(order.checkout?.fee ?? 0))}</small></div><Button variant="outline" onClick={()=>go(`/orders/${order.id}`)}>Track Order</Button></article>):<Empty title="You have no orders yet." text="When you place an order, it will appear here." action={()=>go("/storefront")} actionLabel="Start shopping"/>}</section>;
     if(tab==="installations") return <InstallationRequests orders={orders}/>;
     if(tab==="warranty") return <section className="panel account-panel"><h2>Warranty Records</h2><Empty title="No warranty records yet" text="Warranties for delivered products will appear here." action={()=>go("/account?tab=orders")} actionLabel="View orders"/><div className="prototype-note">Warranty claims are validated against the order date and installation record before a status is issued.</div></section>;
     return <section className="panel account-panel"><h2>Service Requests</h2><p>Submit a service or warranty request linked to a past order.</p>{reqNotice && <Alert tone={reqNotice.tone}>{reqNotice.text}</Alert>}<form onSubmit={submitServiceReq} className="mt-4 grid gap-3"><div className="form-grid"><label className="field"><span>Related order (optional)</span><select value={reqForm.orderId} onChange={e=>setReqForm({...reqForm,orderId:e.target.value})}><option value="">General inquiry</option>{orders.map(o=><option key={o.id} value={o.id}>{o.id}</option>)}</select></label><Field label="Subject" value={reqForm.subject} onChange={e=>setReqForm({...reqForm,subject:e.target.value})} placeholder="e.g. Camera setup support"/></div><Field label="Details" value={reqForm.details} onChange={e=>setReqForm({...reqForm,details:e.target.value})} placeholder="Describe the issue or request"/><Button disabled={submittingReq}>{submittingReq ? "Submitting…" : "Submit Service Request"}</Button></form>{serviceRequests.length > 0 && <div className="mt-6 grid gap-2">{serviceRequests.map(req => <article key={req.id} className="order-row"><div><span>{req.order_id ?? "General inquiry"}</span><strong>{req.subject}</strong><small>{req.details}</small></div><span className="status-pill">{req.status}</span></article>)}</div>}</section>;
@@ -1740,6 +2250,21 @@ export default function App() {
     setOrders(prev => prev.map(o => o.id === id ? { ...o, paid: true } : o));
   };
 
+  const cancelOrder = async (id: string) => {
+    await cancelOrderInDb(id);
+    await Promise.all([loadCatalog(), loadUserScopedData(userId)]);
+  };
+
+  const confirmOrderReceived = async (id: string) => {
+    await confirmOrderReceivedInDb(id);
+    await loadUserScopedData(userId);
+  };
+
+  const adminUpdateOrderStatus = async (id: string, status: OrderStatus) => {
+    await adminUpdateOrderStatusInDb(id, status);
+    await Promise.all([loadCatalog(), loadUserScopedData(userId)]);
+  };
+
   const upsertProduct = async (p: Product) => {
     await upsertProductInDb(p);
     await loadCatalog();
@@ -1806,6 +2331,9 @@ export default function App() {
         orders,
         serviceRequests,
         markPaid,
+        cancelOrder,
+        confirmOrderReceived,
+        adminUpdateOrderStatus,
         upsertProduct,
         deleteProduct,
         createServiceRequest,
@@ -1964,10 +2492,11 @@ function Marketplace({
   if(path==="/compare")return <Compare go={go} cartCount={cartCount} authed={customer} profile={profile} signOut={signOut}/>;
   if(path==="/cart")return <CartPage notice={cartNotice} go={go} items={cartItems} setItems={next=>{setCartNotice("");setCartItems(next);}} authed={customer} profile={profile} signOut={signOut} setPendingCheckout={setPendingCheckout}/>;
   if(path==="/checkout")return <Checkout go={go} cart={checkoutIds} installationRequested={checkoutItems.some(item => item.installation && PRODUCTS.some(p=>p.id===item.id && p.eligible))} authed={customer} profile={profile} signOut={signOut} placeOrder={placeOrder}/>;
-  if(path==="/order-confirmation" || path.startsWith("/track/")) {
-    const id = path.startsWith("/track/") ? path.split("/").pop() : new URLSearchParams(route.split("?")[1]).get("order");
+  if(path==="/orders")return <OrdersPage go={go} orders={customerOrders} cartCount={cartCount} authed={customer} profile={profile} signOut={signOut}/>;
+  if(path==="/order-confirmation" || path.startsWith("/track/") || path.startsWith("/orders/")) {
+    const id = path.startsWith("/track/") || path.startsWith("/orders/") ? path.split("/").pop() : new URLSearchParams(route.split("?")[1]).get("order");
     const order = customer && customerOrders.find(order=>order.id===id);
-    return order ? path.startsWith("/track/") ? <Tracking go={go} order={order}/> : <OrderConfirmation go={go} order={order}/> : <main className="standard-page"><h1>Order unavailable</h1><Button onClick={()=>go("/account?tab=orders")}>Go to My Orders</Button></main>;
+    return order ? (path.startsWith("/track/") || path.startsWith("/orders/")) ? <Tracking go={go} order={order} cartCount={cartCount} authed={customer} profile={profile} signOut={signOut}/> : <OrderConfirmation go={go} order={order}/> : <main className="standard-page"><h1>Order unavailable</h1><Button onClick={()=>go("/orders")}>Go to My Orders</Button></main>;
   }
   return <>{toastNode}<Storefront route={route} go={go} cartCount={cartCount} add={add} authed={customer} profile={profile} signOut={signOut}/></>;
 }

@@ -70,6 +70,8 @@ export type AppProfile = {
   role?: "customer" | "admin";
 };
 
+export type OrderStatus = "To Pay" | "To Ship" | "To Receive" | "Completed" | "Cancelled";
+
 export type AppOrder = {
   id: string;
   date: string;
@@ -317,6 +319,27 @@ export async function placeOrderInDb(
 export async function markOrderPaidInDb(orderId: string): Promise<void> {
   if (!supabase) throw new Error("Supabase is not configured.");
   const { error } = await supabase.from("orders").update({ paid: true }).eq("id", orderId);
+  if (error) throw error;
+}
+
+export async function cancelOrderInDb(orderId: string): Promise<void> {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { error } = await supabase.rpc("cancel_order", { p_order_id: orderId });
+  if (error) throw error;
+}
+
+export async function confirmOrderReceivedInDb(orderId: string): Promise<void> {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { error } = await supabase.rpc("confirm_order_received", { p_order_id: orderId });
+  if (error) throw error;
+}
+
+export async function adminUpdateOrderStatusInDb(orderId: string, status: OrderStatus): Promise<void> {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { error } = await supabase.rpc("admin_update_order_status", {
+    p_order_id: orderId,
+    p_status: status,
+  });
   if (error) throw error;
 }
 
