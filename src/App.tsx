@@ -1,5 +1,16 @@
+import {
+  ADMIN_YEARS,
+  DEFAULT_ADMIN_PERIOD,
+  MONTH_OPTIONS,
+  getManilaDateRange,
+  getMaxMonthForYear,
+  isIsoInRange,
+  normalizePeriodFilter,
+  type AdminPeriodFilter,
+  type AdminYear,
+  type ManilaDateRange,
+} from "./lib/dateRange";
 import { FormEvent, ReactNode, useContext, createContext, useEffect, useRef, useState } from "react";
-
 import { addSelection, availability, isPaymentMethod, paymentLabel, type PaymentMethod, DELIVERY, PAYMENTS, SLOTS, PROPERTIES, firstInstallationDate, paymentStatus, validateCheckout, type CheckoutDetails } from "./checkoutRules";
 import { additions } from "./catalog";
 import { NEGROS_OCCIDENTAL_BARANGAYS, NEGROS_OCCIDENTAL_CITIES, NEGROS_OCCIDENTAL_PROVINCE } from "./negrosOccidental";
@@ -414,39 +425,224 @@ function RegisterPage({ go, onRegister }: { go: (p: string) => void; onRegister:
 }
 
 const ADMIN_NAV = ["Dashboard", "Products", "Inventory", "Orders", "Installations", "Warranty & Service", "Suppliers", "Customers", "Reports & BI", "Staff Management", "Settings"];
+const DATED_ADMIN_SECTIONS = new Set(["Dashboard", "Orders", "Installations", "Warranty & Service", "Customers", "Reports & BI"]);
+
+function AdminPeriodBar({
+  period,
+  setPeriod,
+  range,
+  loading,
+}: {
+  period: AdminPeriodFilter;
+  setPeriod: (next: AdminPeriodFilter) => void;
+  range: ManilaDateRange;
+  loading: boolean;
+}) {
+  const maxMonth = getMaxMonthForYear(period.year);
+  const isDefault = period.year === "all";
+  return (
+    <div className="mb-5 flex flex-wrap items-end justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
+      <div className="flex flex-wrap items-end gap-3">
+        <label className="grid gap-1 text-xs font-bold uppercase tracking-wider text-slate-500">
+          Year (Asia/Manila)
+          <select
+            aria-label="Filter year"
+            className="min-h-10 rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-900"
+            value={String(period.year)}
+            onChange={e => {
+              const raw = e.target.value;
+              if (raw === "all") {
+                setPeriod(DEFAULT_ADMIN_PERIOD);
+                return;
+              }
+              const yr = Number(raw) as Exclude<AdminYear, "all">;
+              const yrMax = getMaxMonthForYear(yr);
+              setPeriod({ year: yr, fromMonth: 1, toMonth: yrMax });
+            }}
+          >
+            {ADMIN_YEARS.map(y => (
+              <option key={String(y)} value={String(y)}>
+                {y === "all" ? "All (2023–2026)" : String(y)}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        {period.year !== "all" && (
+          <>
+            <label className="grid gap-1 text-xs font-bold uppercase tracking-wider text-slate-500">
+              From month
+              <select
+                aria-label="From month"
+                className="min-h-10 rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-900"
+                value={period.fromMonth}
+                onChange={e => {
+                  const nextFrom = Number(e.target.value);
+                  setPeriod(normalizePeriodFilter({ ...period, fromMonth: nextFrom }));
+                }}
+              >
+                {MONTH_OPTIONS.filter(m => m.value <= maxMonth).map(m => (
+                  <option key={m.value} value={m.value} disabled={m.value > period.toMonth}>
+                    {m.full}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="grid gap-1 text-xs font-bold uppercase tracking-wider text-slate-500">
+              To month
+              <select
+                aria-label="To month"
+                className="min-h-10 rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-900"
+                value={period.toMonth}
+                onChange={e => {
+                  const nextTo = Number(e.target.value);
+                  setPeriod(normalizePeriodFilter({ ...period, toMonth: nextTo }));
+                }}
+              >
+                {MONTH_OPTIONS.filter(m => m.value <= maxMonth).map(m => (
+                  <option key={m.value} value={m.value} disabled={m.value < period.fromMonth}>
+                    {m.full}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </>
+        )}
+
+        <Button
+          type="button"
+          variant="outline"
+          disabled={isDefault}
+          onClick={() => setPeriod(DEFAULT_ADMIN_PERIOD)}
+        >
+          Reset
+        </Button>
+      </div>
+
+      <div className="flex items-center gap-2 text-xs font-semibold text-slate-600">
+        <span className="rounded-full bg-blue-50 px-3 py-1 text-blue-800">
+          Period: {range.label}
+        </span>
+        {loading && <span className="text-slate-500">Loading…</span>}
+      </div>
+    </div>
+  );
+}
 
 function AdminPortal({ path, go, visitStorefront }: { path: string; go: (p: string) => void; visitStorefront: () => void }) {
+  const { orders: catalogOrders, serviceRequests: catalogServiceRequests } = useContext(Catalog);
   const [menu, setMenu] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [period, setPeriod] = useState<AdminPeriodFilter>(DEFAULT_ADMIN_PERIOD);
+  const range = getManilaDateRange(period);
+  const [periodOrders, setPeriodOrders] = useState<Order[]>(catalogOrders);
+  const [periodServiceRequests, setPeriodServiceRequests] = useState<ServiceRequestRecord[]>(catalogServiceRequests);
+  const [loadingPeriod, setLoadingPeriod] = useState(false);
+  const [periodError, setPeriodError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    if (!isSupabaseConfigured) {
+      setPeriodOrders(catalogOrders.filter(o => isIsoInRange(o.date, range)));
+      setPeriodServiceRequests(catalogServiceRequests.filter(r => isIsoInRange(r.created_at, range)));
+      setPeriodError("");
+      return;
+    }
+    setLoadingPeriod(true);
+    setPeriodError("");
+    Promise.all([fetchOrdersFromDb(range), fetchServiceRequestsFromDb(range)])
+      .then(([ords, reqs]) => {
+        if (!active) return;
+        setPeriodOrders(ords);
+        setPeriodServiceRequests(reqs);
+      })
+      .catch(err => {
+        if (active) setPeriodError(formatDbError(err, "Could not load period data."));
+      })
+      .finally(() => {
+        if (active) setLoadingPeriod(false);
+      });
+    return () => { active = false; };
+  }, [range.startIso, range.endExclusiveIso, catalogOrders, catalogServiceRequests]);
+
   const slug = path.replace("/admin/", "");
   const active = slug === "dashboard" ? "Dashboard" : ADMIN_NAV.find(x => x.toLowerCase().replace(/ & /g, "-").replace(/ /g, "-") === slug) || "Dashboard";
   const nav = (item: string) => go(item === "Dashboard" ? "/admin/dashboard" : `/admin/${item.toLowerCase().replace(/ & /g, "-").replace(/ /g, "-")}`);
+  const isDated = DATED_ADMIN_SECTIONS.has(active);
+
   return <main className="admin-layout"><aside className={`admin-sidebar ${menu ? "open" : ""}`}><Logo light/><div className="org-lock"><Icon name="shield" size={16}/><span><small>ORGANIZATION</small>PinoyTech Solutions</span></div><nav>{ADMIN_NAV.map((item, i) => <button key={item} className={active === item ? "active" : ""} onClick={() => {nav(item); setMenu(false);}}><Icon name={i === 0 ? "chart" : i < 5 ? "box" : i === 8 ? "chart" : "user"} size={19}/>{item}</button>)}</nav><div className="sidebar-foot">Admin Portal • Prototype</div></aside>
     <section className="admin-main"><header className="admin-top"><button className="menu-button" onClick={() => setMenu(!menu)}><Icon name="menu"/></button><div><span className="breadcrumb">ADMIN PORTAL / {active.toUpperCase()}</span><h1>{active}</h1></div><div className="top-actions"><Button variant="outline" onClick={visitStorefront}><Icon name="store" size={17}/> Visit Customer Storefront</Button><button className="admin-profile"><span>PA</span><div><strong>PinoyTech Admin</strong><small>Administrator</small></div></button></div></header>
-      <div className="admin-content">{active === "Dashboard" ? <AdminDashboard go={go}/> : active === "Settings" ? <Settings saved={saved} setSaved={setSaved}/> : <AdminModule name={active}/>}</div>
+      <div className="admin-content">
+        {isDated && <AdminPeriodBar period={period} setPeriod={setPeriod} range={range} loading={loadingPeriod} />}
+        {isDated && periodError && <div className="mb-4"><Alert tone="error">{periodError}</Alert></div>}
+        {active === "Dashboard" ? <AdminDashboard go={go} orders={periodOrders} serviceRequests={periodServiceRequests} period={period} range={range}/> : active === "Settings" ? <Settings saved={saved} setSaved={setSaved}/> : <AdminModule name={active} periodOrders={periodOrders} periodServiceRequests={periodServiceRequests} range={range}/>}
+      </div>
     </section></main>;
 }
 
-function AdminDashboard({ go }: { go: (p: string) => void }) {
-  const { products: PRODUCTS, orders, serviceRequests } = useContext(Catalog);
+function manilaDateParts(iso: string): { year: number; month: number } | null {
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return null;
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Manila",
+    year: "numeric",
+    month: "2-digit",
+  }).formatToParts(d);
+  return {
+    year: Number(parts.find(p => p.type === "year")?.value ?? 0),
+    month: Number(parts.find(p => p.type === "month")?.value ?? 0),
+  };
+}
+
+function AdminDashboard({
+  go,
+  orders,
+  serviceRequests,
+  period,
+  range,
+}: {
+  go: (p: string) => void;
+  orders: Order[];
+  serviceRequests: ServiceRequestRecord[];
+  period: AdminPeriodFilter;
+  range: ManilaDateRange;
+}) {
+  const { products: PRODUCTS } = useContext(Catalog);
   const installations = orders.filter(order=>order.checkout?.installation);
   const openRequests = serviceRequests.filter(r => r.status !== "Resolved");
   const low = PRODUCTS.filter(lowStock).sort((a,b)=>a.stock-b.stock);
   const out = PRODUCTS.filter(p=>p.stock===0);
-  const days = Array.from({length:7}, (_,i) => {
-    const date = new Date(); date.setDate(date.getDate() - (6-i));
-    return { label: date.toLocaleDateString("en-PH", {weekday:"short"}), value: orders.filter(o=>new Date(o.date).toDateString()===date.toDateString()).reduce((sum,o)=>sum+o.items.reduce((total,p)=>total+p.price,0)+(o.checkout?.fee ?? 0),0) };
-  });
-  const peak = Math.max(1,...days.map(day=>day.value));
+
+  const buckets = period.year === "all"
+    ? ([2023, 2024, 2025, 2026] as const).map(yr => ({
+        label: String(yr),
+        value: orders
+          .filter(o => manilaDateParts(o.date)?.year === yr)
+          .reduce((sum, o) => sum + o.items.reduce((total, p) => total + p.price, 0) + (o.checkout?.fee ?? 0), 0),
+      }))
+    : MONTH_OPTIONS.filter(m => m.value >= period.fromMonth && m.value <= period.toMonth).map(m => ({
+        label: m.short,
+        value: orders
+          .filter(o => {
+            const p = manilaDateParts(o.date);
+            return p?.year === period.year && p.month === m.value;
+          })
+          .reduce((sum, o) => sum + o.items.reduce((total, p) => total + p.price, 0) + (o.checkout?.fee ?? 0), 0),
+      }));
+
+  const peak = Math.max(1, ...buckets.map(b => b.value));
+  const totalSales = orders.reduce((sum, o) => sum + o.items.reduce((total, p) => total + p.price, 0) + (o.checkout?.fee ?? 0), 0);
+
   const metrics = [
-    ["New & pending orders", orders.length, "Storefront orders", "orders", "blue"],
-    ["Low-stock items", low.length, `${out.length} out of stock`, "inventory", "amber"],
-    ["Pending installations", installations.length, "Awaiting confirmation", "installations", "violet"],
-    ["Open service requests", openRequests.length, `${serviceRequests.length} total`, "warranty-service", "rose"],
+    ["Orders", orders.length, `Period: ${range.label}`, "orders", "blue"],
+    ["Low-stock items", low.length, `Current · ${out.length} out of stock`, "inventory", "amber"],
+    ["Installations", installations.length, `Period: ${range.label}`, "installations", "violet"],
+    ["Open service requests", openRequests.length, `${serviceRequests.length} total (${range.label})`, "warranty-service", "rose"],
   ];
-  return <><Alert>Welcome back, PinoyTech Admin.</Alert><div className="section-title"><div><h2>Business overview</h2><p>Here’s what needs your attention today.</p></div><span>Updated just now</span></div><div className="metric-grid">{metrics.map(m => <button key={m[0]} className={`metric metric-${m[4]}`} onClick={() => go(`/admin/${m[3]}`)}>{m[3] === "inventory" && low.length ? <ProductThumb product={low[0]}/> : <div className="metric-icon"><Icon name={m[3] === "orders" ? "cart" : m[3] === "installations" ? "clock" : "box"}/></div>}<span>{m[0]}</span><strong>{m[1]}</strong><small>{m[2]}</small><i><Icon name="arrow" size={17}/></i></button>)}</div>
-    <div className="dashboard-grid"><section className="panel sales-panel"><div className="panel-head"><div><h3>Sales summary</h3><p>Order value over the last 7 days</p></div><button onClick={() => go("/admin/reports-bi")}>View report <Icon name="arrow" size={15}/></button></div><div className="sales-total"><strong>{money(days.reduce((sum,day)=>sum+day.value,0))}</strong><span>Includes unpaid orders</span></div><div className="chart">{days.map(day => <div key={day.label} title={`${day.label}: ${money(day.value)}`}><span style={{height: `${day.value/peak*100}%`}}/><small>{day.label}</small></div>)}</div></section>
-      <section className="panel"><div className="panel-head"><div><h3>Attention required</h3><p>Priority operations</p></div></div><div className="task-list">{[...out,...low].slice(0,5).map(p => <button key={p.id} onClick={() => go("/admin/inventory")}><span className={p.stock ? "dot amber" : "dot red"}/>{p.name}<small>{p.stock ? `${p.stock} units remaining` : "Out of stock"}</small></button>)}<button onClick={() => go("/admin/installations")}><span className="dot blue"/>{installations.length} installation requests<small>Awaiting confirmation</small></button></div></section></div></>;
+  return <><Alert>Welcome back, PinoyTech Admin.</Alert><div className="section-title"><div><h2>Business overview</h2><p>Showing dated metrics for <strong>{range.label}</strong> (stock counts are Current).</p></div><span>{range.label}</span></div><div className="metric-grid">{metrics.map(m => <button key={m[0]} className={`metric metric-${m[4]}`} onClick={() => go(`/admin/${m[3]}`)}>{m[3] === "inventory" && low.length ? <ProductThumb product={low[0]}/> : <div className="metric-icon"><Icon name={m[3] === "orders" ? "cart" : m[3] === "installations" ? "clock" : "box"}/></div>}<span>{m[0]}</span><strong>{m[1]}</strong><small>{m[2]}</small><i><Icon name="arrow" size={17}/></i></button>)}</div>
+    <div className="dashboard-grid"><section className="panel sales-panel"><div className="panel-head"><div><h3>Sales summary</h3><p>Order value for {range.label}</p></div><button onClick={() => go("/admin/reports-bi")}>View report <Icon name="arrow" size={15}/></button></div>{orders.length ? <><div className="sales-total"><strong>{money(totalSales)}</strong><span>{orders.length} {orders.length === 1 ? "order" : "orders"} in {range.label}</span></div><div className="chart">{buckets.map(day => <div key={day.label} title={`${day.label}: ${money(day.value)}`}><span style={{height: `${day.value/peak*100}%`}}/><small>{day.label}</small></div>)}</div></> : <div className="py-10 text-center text-sm text-slate-500">No data</div>}</section>
+      <section className="panel"><div className="panel-head"><div><h3>Attention required</h3><p>Current inventory & period requests</p></div></div><div className="task-list">{[...out,...low].slice(0,5).map(p => <button key={p.id} onClick={() => go("/admin/inventory")}><span className={p.stock ? "dot amber" : "dot red"}/>{p.name}<small>Current · {p.stock ? `${p.stock} units remaining` : "Out of stock"}</small></button>)}<button onClick={() => go("/admin/installations")}><span className="dot blue"/>{installations.length} installation requests<small>{range.label}</small></button></div></section></div></>;
 }
 
 function SuppliersPanel() {
@@ -659,7 +855,7 @@ function SuppliersPanel() {
   );
 }
 
-function CustomersPanel({ orders }: { orders: Order[] }) {
+function CustomersPanel({ orders, range }: { orders: Order[]; range: ManilaDateRange }) {
   const [profiles, setProfiles] = useState<AdminProfileRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
@@ -668,11 +864,11 @@ function CustomersPanel({ orders }: { orders: Order[] }) {
 
   useEffect(() => {
     setLoading(true);
-    fetchAllProfilesFromDb()
+    fetchAllProfilesFromDb(range)
       .then(rows => setProfiles(rows.filter(r => r.role === "customer")))
-      .catch(err => setError(err instanceof Error ? err.message : "Could not load customers."))
+      .catch(err => setError(formatDbError(err, "Could not load customers.")))
       .finally(() => setLoading(false));
-  }, []);
+  }, [range.startIso, range.endExclusiveIso]);
 
   const orderStats = (email: string) => {
     const normalized = email.trim().toLowerCase();
@@ -692,8 +888,8 @@ function CustomersPanel({ orders }: { orders: Order[] }) {
     <section className="panel account-panel">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2>Customers</h2>
-          <p className="text-sm text-slate-500">Registered customer accounts and order totals.</p>
+          <h2>Customers ({range.label})</h2>
+          <p className="text-sm text-slate-500">Registered customer accounts and order totals for {range.label}.</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <input
@@ -737,13 +933,23 @@ function CustomersPanel({ orders }: { orders: Order[] }) {
           );
         })
       ) : (
-        <p className="text-sm text-slate-500">No customers found.</p>
+        <p className="text-sm text-slate-500">No data</p>
       )}
     </section>
   );
 }
 
-function ReportsPanel({ products, orders, serviceRequests }: { products: Product[]; orders: Order[]; serviceRequests: ServiceRequestRecord[] }) {
+function ReportsPanel({
+  products,
+  orders,
+  serviceRequests,
+  range,
+}: {
+  products: Product[];
+  orders: Order[];
+  serviceRequests: ServiceRequestRecord[];
+  range: ManilaDateRange;
+}) {
   const orderTotal = (o: Order) => o.items.reduce((sum, p) => sum + p.price, 0) + (o.checkout?.fee ?? 0);
   const totalRevenue = orders.reduce((sum, o) => sum + orderTotal(o), 0);
   const paidRevenue = orders.filter(o => o.paid).reduce((sum, o) => sum + orderTotal(o), 0);
@@ -781,16 +987,16 @@ function ReportsPanel({ products, orders, serviceRequests }: { products: Product
   };
 
   const exportOrders = () => {
-    downloadCsv("pinoytech-orders.csv", [
-      ["Order ID", "Date", "Email", "Items", "Total (PHP)", "Paid", "Installation"],
-      ...orders.map(o => [o.id, o.date, o.email, String(o.items.length), String(orderTotal(o)), o.paid ? "Yes" : "No", o.checkout?.installation ? "Yes" : "No"]),
+    downloadCsv(`pinoytech-orders-${range.slug}.csv`, [
+      ["Period", "Order ID", "Date", "Email", "Status", "Items", "Total (PHP)", "Paid", "Installation"],
+      ...orders.map(o => [range.label, o.id, o.date, o.email, normalizeOrderStatus(o.status), String(o.items.length), String(orderTotal(o)), o.paid ? "Yes" : "No", o.checkout?.installation ? "Yes" : "No"]),
     ]);
   };
 
   const exportInventory = () => {
-    downloadCsv("pinoytech-inventory.csv", [
-      ["ID", "Name", "Category", "Price (PHP)", "Stock", "Inventory Value (PHP)"],
-      ...products.map(p => [p.id, p.name, p.category, String(p.price), String(p.stock), String(p.price * p.stock)]),
+    downloadCsv("pinoytech-inventory-current.csv", [
+      ["Snapshot", "ID", "Name", "Category", "Price (PHP)", "Stock", "Inventory Value (PHP)"],
+      ...products.map(p => ["Current", p.id, p.name, p.category, String(p.price), String(p.stock), String(p.price * p.stock)]),
     ]);
   };
 
@@ -798,58 +1004,62 @@ function ReportsPanel({ products, orders, serviceRequests }: { products: Product
     <>
       <div className="section-title">
         <div>
-          <h2>Reports & BI</h2>
-          <p>Live sales, installation attach rate, and inventory valuation across PinoyTech Solutions.</p>
+          <h2>Reports & BI ({range.label})</h2>
+          <p>Sales, installation attach rate for <strong>{range.label}</strong>, and Current inventory valuation.</p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" onClick={exportOrders}>Export Orders CSV</Button>
-          <Button variant="outline" onClick={exportInventory}>Export Inventory CSV</Button>
+          <Button variant="outline" onClick={exportOrders}>Export Orders CSV ({range.label})</Button>
+          <Button variant="outline" onClick={exportInventory}>Export Inventory CSV (Current)</Button>
         </div>
       </div>
 
       <div className="metric-grid">
         <div className="metric metric-blue">
-          <span>Total order revenue</span>
-          <strong>{money(totalRevenue)}</strong>
-          <small>{money(paidRevenue)} collected</small>
+          <span>Total order revenue ({range.label})</span>
+          <strong>{orders.length ? money(totalRevenue) : "No data"}</strong>
+          <small>{orders.length ? `${money(paidRevenue)} collected` : range.label}</small>
         </div>
         <div className="metric metric-amber">
-          <span>Average order value</span>
-          <strong>{money(avgOrder)}</strong>
+          <span>Average order value ({range.label})</span>
+          <strong>{orders.length ? money(avgOrder) : "No data"}</strong>
           <small>{orders.length} total orders</small>
         </div>
         <div className="metric metric-violet">
-          <span>Installation attach rate</span>
-          <strong>{installRate}%</strong>
+          <span>Installation attach rate ({range.label})</span>
+          <strong>{orders.length ? `${installRate}%` : "No data"}</strong>
           <small>{installOrders} scheduled orders</small>
         </div>
         <div className="metric metric-rose">
-          <span>Inventory valuation</span>
+          <span>Inventory valuation (Current)</span>
           <strong>{money(inventoryValue)}</strong>
-          <small>{serviceRequests.filter(r => r.status !== "Resolved").length} open service tickets</small>
+          <small>Current stock · {serviceRequests.filter(r => r.status !== "Resolved").length} open tickets ({range.label})</small>
         </div>
       </div>
 
       <div className="dashboard-grid">
         <section className="panel">
-          <h3>Revenue by category</h3>
-          <div className="mt-4 grid gap-3">
-            {byCategory.map(({ cat, rev }) => (
-              <div key={cat} className="grid gap-1">
-                <div className="flex justify-between text-sm">
-                  <span className="font-medium text-slate-700">{cat}</span>
-                  <strong>{money(rev)}</strong>
+          <h3>Revenue by category ({range.label})</h3>
+          {orders.length ? (
+            <div className="mt-4 grid gap-3">
+              {byCategory.map(({ cat, rev }) => (
+                <div key={cat} className="grid gap-1">
+                  <div className="flex justify-between text-sm">
+                    <span className="font-medium text-slate-700">{cat}</span>
+                    <strong>{money(rev)}</strong>
+                  </div>
+                  <div className="h-2.5 overflow-hidden rounded-full bg-slate-100">
+                    <div className="h-full rounded-full bg-blue-600" style={{ width: `${Math.round((rev / maxCatRev) * 100)}%` }} />
+                  </div>
                 </div>
-                <div className="h-2.5 overflow-hidden rounded-full bg-slate-100">
-                  <div className="h-full rounded-full bg-blue-600" style={{ width: `${Math.round((rev / maxCatRev) * 100)}%` }} />
-                </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          ) : (
+            <p className="mt-3 text-sm text-slate-500">No data</p>
+          )}
         </section>
 
         <section className="panel">
-          <h3>Top-selling products</h3>
+          <h3>Top-selling products ({range.label})</h3>
           {topProducts.length ? (
             <div className="mt-3 grid gap-2">
               {topProducts.map(item => (
@@ -863,7 +1073,7 @@ function ReportsPanel({ products, orders, serviceRequests }: { products: Product
               ))}
             </div>
           ) : (
-            <p className="mt-3 text-sm text-slate-500">No product sales recorded yet.</p>
+            <p className="mt-3 text-sm text-slate-500">No data</p>
           )}
         </section>
       </div>
@@ -973,10 +1183,12 @@ function StaffPanel() {
 
 function AdminOrdersPanel({
   orders: fallbackOrders,
+  range,
   markPaid,
   adminUpdateOrderStatus,
 }: {
   orders: Order[];
+  range: ManilaDateRange;
   markPaid: (id: string) => Promise<void>;
   adminUpdateOrderStatus: (id: string, status: OrderStatus) => Promise<void>;
 }) {
@@ -1002,13 +1214,21 @@ function AdminOrdersPanel({
       const localFiltered = fallbackOrders.filter(o => targetFilter === "All" || normalizeOrderStatus(o.status) === targetFilter);
       setTotalFiltered(localFiltered.length);
       setPagedOrders(localFiltered.slice((targetPage - 1) * PAGE_SIZE, targetPage * PAGE_SIZE));
+      setStatusCounts({
+        All: fallbackOrders.length,
+        "To Pay": fallbackOrders.filter(o => normalizeOrderStatus(o.status) === "To Pay").length,
+        "To Ship": fallbackOrders.filter(o => normalizeOrderStatus(o.status) === "To Ship").length,
+        "To Receive": fallbackOrders.filter(o => normalizeOrderStatus(o.status) === "To Receive").length,
+        Completed: fallbackOrders.filter(o => normalizeOrderStatus(o.status) === "Completed").length,
+        Cancelled: fallbackOrders.filter(o => normalizeOrderStatus(o.status) === "Cancelled").length,
+      });
       return;
     }
     setLoadingPage(true);
     try {
       const [pageRes, countsRes] = await Promise.all([
-        fetchOrdersPageFromDb({ page: targetPage, pageSize: PAGE_SIZE, statusFilter: targetFilter }),
-        fetchOrderStatusCountsFromDb(),
+        fetchOrdersPageFromDb({ page: targetPage, pageSize: PAGE_SIZE, statusFilter: targetFilter, range }),
+        fetchOrderStatusCountsFromDb(range),
       ]);
       setPagedOrders(pageRes.orders);
       setTotalFiltered(pageRes.total);
@@ -1021,8 +1241,12 @@ function AdminOrdersPanel({
   };
 
   useEffect(() => {
+    setPage(1);
+  }, [range.startIso, range.endExclusiveIso]);
+
+  useEffect(() => {
     loadOrdersPage(page, statusFilter);
-  }, [page, statusFilter, fallbackOrders]);
+  }, [page, statusFilter, range.startIso, range.endExclusiveIso, fallbackOrders]);
 
   const totalPages = Math.max(1, Math.ceil(totalFiltered / PAGE_SIZE));
 
@@ -1040,8 +1264,8 @@ function AdminOrdersPanel({
     <section className="panel account-panel">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2>Storefront orders</h2>
-          <p className="text-sm text-slate-500">Review customer orders and update fulfillment status.</p>
+          <h2>Storefront orders ({range.label})</h2>
+          <p className="text-sm text-slate-500">Review customer orders and update fulfillment status for {range.label}.</p>
         </div>
         <div className="flex flex-wrap gap-1.5">
           {(["All", ...ORDER_STATUSES] as const).map(tab => (
@@ -1171,14 +1395,24 @@ function AdminOrdersPanel({
           )}
         </>
       ) : (
-        <p>No orders match this status.</p>
+        <p className="py-4 text-sm text-slate-500">No data</p>
       )}
     </section>
   );
 }
 
-function AdminModule({ name }: { name: string }) {
-  const { products: PRODUCTS, orders, serviceRequests, markPaid, adminUpdateOrderStatus, upsertProduct, deleteProduct, updateServiceRequestStatus, deleteServiceRequest } = useContext(Catalog);
+function AdminModule({
+  name,
+  periodOrders,
+  periodServiceRequests,
+  range,
+}: {
+  name: string;
+  periodOrders: Order[];
+  periodServiceRequests: ServiceRequestRecord[];
+  range: ManilaDateRange;
+}) {
+  const { products: PRODUCTS, markPaid, adminUpdateOrderStatus, upsertProduct, deleteProduct, updateServiceRequestStatus, deleteServiceRequest } = useContext(Catalog);
   const [inventoryFilter, setInventoryFilter] = useState("all");
   const [notice, setNotice] = useState<{ tone: "success" | "error"; text: string } | null>(null);
   const [editing, setEditing] = useState<Product | null>(null);
@@ -1246,12 +1480,12 @@ function AdminModule({ name }: { name: string }) {
     }
   };
 
-  if (name === "Orders") return <AdminOrdersPanel orders={orders} markPaid={markPaid} adminUpdateOrderStatus={adminUpdateOrderStatus} />;
-  if (name === "Installations") return <InstallationRequests orders={orders}/>;
-  if (name === "Warranty & Service") return <section className="panel account-panel"><h2>Service requests</h2>{notice && <Alert tone={notice.tone}>{notice.text}</Alert>}{serviceRequests.length ? serviceRequests.map(req => <article className="order-row" key={req.id}><div><span>{req.order_id ?? "General inquiry"}</span><strong>{req.subject}</strong><small>{req.details}</small><small>{new Date(req.created_at).toLocaleDateString("en-PH")}</small></div><div className="flex flex-wrap items-center gap-2"><select aria-label={`Status for ${req.subject}`} className="min-h-10 rounded-lg border border-slate-300 bg-white px-2 text-sm" value={req.status} onChange={async e => { try { await updateServiceRequestStatus(req.id, e.target.value as ServiceRequestRecord["status"]); setNotice({tone:"success",text:"Service request updated."}); } catch { setNotice({tone:"error",text:"Could not update status."}); } }}><option value="Open">Open</option><option value="In Progress">In Progress</option><option value="Resolved">Resolved</option></select><button type="button" onClick={async () => { if (!window.confirm(`Delete service request "${req.subject}"?`)) return; try { await deleteServiceRequest(req.id); setNotice({tone:"success",text:"Service request deleted."}); } catch { setNotice({tone:"error",text:"Could not delete service request."}); } }} className="min-h-10 rounded-lg px-3 text-sm font-semibold text-rose-600 hover:bg-rose-50">Delete</button></div></article>) : <p>No service requests yet.</p>}</section>;
+  if (name === "Orders") return <AdminOrdersPanel orders={periodOrders} range={range} markPaid={markPaid} adminUpdateOrderStatus={adminUpdateOrderStatus} />;
+  if (name === "Installations") return <InstallationRequests orders={periodOrders} periodLabel={range.label}/>;
+  if (name === "Warranty & Service") return <section className="panel account-panel"><h2>Service requests ({range.label})</h2>{notice && <Alert tone={notice.tone}>{notice.text}</Alert>}{periodServiceRequests.length ? periodServiceRequests.map(req => <article className="order-row" key={req.id}><div><span>{req.order_id ?? "General inquiry"}</span><strong>{req.subject}</strong><small>{req.details}</small><small>{new Date(req.created_at).toLocaleDateString("en-PH")}</small></div><div className="flex flex-wrap items-center gap-2"><select aria-label={`Status for ${req.subject}`} className="min-h-10 rounded-lg border border-slate-300 bg-white px-2 text-sm" value={req.status} onChange={async e => { try { await updateServiceRequestStatus(req.id, e.target.value as ServiceRequestRecord["status"]); setNotice({tone:"success",text:"Service request updated."}); } catch { setNotice({tone:"error",text:"Could not update status."}); } }}><option value="Open">Open</option><option value="In Progress">In Progress</option><option value="Resolved">Resolved</option></select><button type="button" onClick={async () => { if (!window.confirm(`Delete service request "${req.subject}"?`)) return; try { await deleteServiceRequest(req.id); setNotice({tone:"success",text:"Service request deleted."}); } catch { setNotice({tone:"error",text:"Could not delete service request."}); } }} className="min-h-10 rounded-lg px-3 text-sm font-semibold text-rose-600 hover:bg-rose-50">Delete</button></div></article>) : <p className="text-sm text-slate-500">No data</p>}</section>;
   if (name === "Suppliers") return <SuppliersPanel />;
-  if (name === "Customers") return <CustomersPanel orders={orders} />;
-  if (name === "Reports & BI") return <ReportsPanel products={PRODUCTS} orders={orders} serviceRequests={serviceRequests} />;
+  if (name === "Customers") return <CustomersPanel orders={periodOrders} range={range} />;
+  if (name === "Reports & BI") return <ReportsPanel products={PRODUCTS} orders={periodOrders} serviceRequests={periodServiceRequests} range={range} />;
   if (name === "Staff Management") return <StaffPanel />;
   return <><div className="section-title"><div><h2>{name}</h2><p>Manage PinoyTech Solutions {name.toLowerCase()} in one place.</p></div>{productModule && <Button onClick={openCreate}>New {name.replace(/s$/, "")}</Button>}</div>
     {notice && <Alert tone={notice.tone}>{notice.text}</Alert>}
@@ -2133,9 +2367,19 @@ function Tracking({
   );
 }
 
-function InstallationRequests({orders}:{orders:Order[]}) {
-  const requests=orders.flatMap(order=>order.checkout?.installation ? [{id:order.id, ...order.checkout.installation}] : []);
-  return <section className="panel account-panel"><h2>Installation Appointments</h2>{requests.length ? requests.map(request=><article className="order-row" key={request.id}><div><strong>{request.id}</strong><small>{request.date} · {request.slot}</small><small>{request.property}</small></div><span className="status-pill">Pending confirmation</span></article>) : <p>No installation requests yet.</p>}</section>;
+function InstallationRequests({ orders, periodLabel }: { orders: Order[]; periodLabel?: string }) {
+  const requests = orders.flatMap(order => order.checkout?.installation ? [{ id: order.id, ...order.checkout.installation }] : []);
+  return (
+    <section className="panel account-panel">
+      <h2>Installation Appointments{periodLabel ? ` (${periodLabel})` : ""}</h2>
+      {requests.length ? requests.map(request => (
+        <article className="order-row" key={request.id}>
+          <div><strong>{request.id}</strong><small>{request.date} · {request.slot}</small><small>{request.property}</small></div>
+          <span className="status-pill">Pending confirmation</span>
+        </article>
+      )) : <p className="text-sm text-slate-500">{periodLabel ? "No data" : "No installation requests yet."}</p>}
+    </section>
+  );
 }
 
 function Account({ route, go, profile, setProfile, signOut, orders, flash, clearFlash }: { route:string; go:(p:string)=>void; profile:Profile; setProfile:(p:Profile)=>Promise<void>; signOut:()=>void; orders:Order[]; flash:string; clearFlash:()=>void }) {

@@ -1,4 +1,5 @@
 import type { CheckoutDetails } from "../checkoutRules";
+import type { ManilaDateRange } from "./dateRange";
 import { supabase } from "./supabase";
 
 export type ProductRow = {
@@ -284,17 +285,20 @@ function mapOrderRow(row: Record<string, unknown>): AppOrder {
   };
 }
 
-export async function fetchOrdersFromDb(): Promise<AppOrder[]> {
+export async function fetchOrdersFromDb(range?: ManilaDateRange): Promise<AppOrder[]> {
   if (!supabase) return [];
   const allRows: Record<string, unknown>[] = [];
   const pageSize = 1000;
   let from = 0;
   while (true) {
-    const { data, error } = await supabase
+    let query = supabase
       .from("orders")
       .select("*, order_items(*)")
-      .order("created_at", { ascending: false })
-      .range(from, from + pageSize - 1);
+      .order("created_at", { ascending: false });
+    if (range) {
+      query = query.gte("created_at", range.startIso).lt("created_at", range.endExclusiveIso);
+    }
+    const { data, error } = await query.range(from, from + pageSize - 1);
     if (error) throw error;
     const batch = (data ?? []) as Record<string, unknown>[];
     allRows.push(...batch);
@@ -308,6 +312,7 @@ export async function fetchOrdersPageFromDb(params: {
   page: number;
   pageSize: number;
   statusFilter: "All" | OrderStatus;
+  range?: ManilaDateRange;
 }): Promise<{ orders: AppOrder[]; total: number }> {
   if (!supabase) return { orders: [], total: 0 };
   const from = (params.page - 1) * params.pageSize;
@@ -316,6 +321,9 @@ export async function fetchOrdersPageFromDb(params: {
     .from("orders")
     .select("*, order_items(*)", { count: "exact" })
     .order("created_at", { ascending: false });
+  if (params.range) {
+    query = query.gte("created_at", params.range.startIso).lt("created_at", params.range.endExclusiveIso);
+  }
   if (params.statusFilter !== "All") {
     if (params.statusFilter === "To Ship") {
       query = query.in("status", ["To Ship", "Processing"]);
@@ -331,7 +339,7 @@ export async function fetchOrdersPageFromDb(params: {
   };
 }
 
-export async function fetchOrderStatusCountsFromDb(): Promise<Record<"All" | OrderStatus, number>> {
+export async function fetchOrderStatusCountsFromDb(range?: ManilaDateRange): Promise<Record<"All" | OrderStatus, number>> {
   const empty: Record<"All" | OrderStatus, number> = {
     All: 0,
     "To Pay": 0,
@@ -343,6 +351,7 @@ export async function fetchOrderStatusCountsFromDb(): Promise<Record<"All" | Ord
   if (!supabase) return empty;
   const countStatus = async (statuses?: string[]) => {
     let q = supabase!.from("orders").select("id", { count: "exact", head: true });
+    if (range) q = q.gte("created_at", range.startIso).lt("created_at", range.endExclusiveIso);
     if (statuses?.length) q = q.in("status", statuses);
     const { count, error } = await q;
     if (error) throw error;
@@ -465,14 +474,27 @@ export async function syncCartToDb(userId: string, items: AppCartItem[]): Promis
   if (insErr) throw insErr;
 }
 
-export async function fetchServiceRequestsFromDb(): Promise<ServiceRequestRecord[]> {
+export async function fetchServiceRequestsFromDb(range?: ManilaDateRange): Promise<ServiceRequestRecord[]> {
   if (!supabase) return [];
-  const { data, error } = await supabase
-    .from("service_requests")
-    .select("*")
-    .order("created_at", { ascending: false });
-  if (error) throw error;
-  return (data ?? []) as ServiceRequestRecord[];
+  const allRows: ServiceRequestRecord[] = [];
+  const pageSize = 1000;
+  let from = 0;
+  while (true) {
+    let query = supabase
+      .from("service_requests")
+      .select("*")
+      .order("created_at", { ascending: false });
+    if (range) {
+      query = query.gte("created_at", range.startIso).lt("created_at", range.endExclusiveIso);
+    }
+    const { data, error } = await query.range(from, from + pageSize - 1);
+    if (error) throw error;
+    const batch = (data ?? []) as ServiceRequestRecord[];
+    allRows.push(...batch);
+    if (batch.length < pageSize) break;
+    from += pageSize;
+  }
+  return allRows;
 }
 
 export async function createServiceRequestInDb(
@@ -523,14 +545,27 @@ export async function saveStoreSettingsInDb(settings: StoreSettingsRecord): Prom
   if (error) throw error;
 }
 
-export async function fetchAllProfilesFromDb(): Promise<AdminProfileRecord[]> {
+export async function fetchAllProfilesFromDb(range?: ManilaDateRange): Promise<AdminProfileRecord[]> {
   if (!supabase) return [];
-  const { data, error } = await supabase
-    .from("profiles")
-    .select("id, role, name, email, mobile, property, address, created_at")
-    .order("created_at", { ascending: false });
-  if (error) throw error;
-  return (data ?? []) as AdminProfileRecord[];
+  const allRows: AdminProfileRecord[] = [];
+  const pageSize = 1000;
+  let from = 0;
+  while (true) {
+    let query = supabase
+      .from("profiles")
+      .select("id, role, name, email, mobile, property, address, created_at")
+      .order("created_at", { ascending: false });
+    if (range) {
+      query = query.gte("created_at", range.startIso).lt("created_at", range.endExclusiveIso);
+    }
+    const { data, error } = await query.range(from, from + pageSize - 1);
+    if (error) throw error;
+    const batch = (data ?? []) as AdminProfileRecord[];
+    allRows.push(...batch);
+    if (batch.length < pageSize) break;
+    from += pageSize;
+  }
+  return allRows;
 }
 
 export async function setUserRoleInDb(userId: string, role: "customer" | "admin"): Promise<void> {
